@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 
 LayoutMode = Literal["straight", "brick", "diagonal"]
 RotationDegrees = Literal[0, 90, 180, 270]
+FinishMode = Literal["matte", "satin", "glossy"]
 
 _HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
@@ -57,6 +58,8 @@ class RenderFloorParams(BaseModel):
     grout_color: str = "#CCCCCC"
     grout_thickness: int = Field(default=4, ge=0, le=50)
     tile_scale: float = Field(default=1.0, gt=0.0, le=10.0)
+    shadow_intensity: float = Field(default=0.6, ge=0.0, le=1.0)
+    finish: FinishMode = "matte"
 
     @field_validator("layout", mode="before")
     @classmethod
@@ -66,6 +69,13 @@ class RenderFloorParams(BaseModel):
             if normalized == "grid":
                 return "straight"
             return normalized
+        return value
+
+    @field_validator("finish", mode="before")
+    @classmethod
+    def _normalize_finish(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
         return value
 
     @field_validator("corners", mode="before")
@@ -111,3 +121,43 @@ class RenderFloorParams(BaseModel):
         if len(hex_digits) == 3:
             hex_digits = "".join(ch * 2 for ch in hex_digits)
         return f"#{hex_digits.upper()}"
+
+
+class AutoSelectFurnitureParams(BaseModel):
+    """Validated bounding box parameters for POST /api/v1/auto-select-furniture."""
+
+    bbox: list[float] = Field(
+        ...,
+        min_length=4,
+        max_length=4,
+        description="Bounding box coordinates [x1, y1, x2, y2].",
+    )
+
+    @field_validator("bbox", mode="before")
+    @classmethod
+    def _parse_bbox(cls, value: object) -> list[float]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("bbox must be a valid JSON list [x1, y1, x2, y2].") from exc
+
+        if not isinstance(value, (list, tuple)) or len(value) != 4:
+            raise ValueError("bbox must contain exactly 4 numbers: [x1, y1, x2, y2].")
+
+        parsed: list[float] = []
+        for idx, coord in enumerate(value):
+            if isinstance(coord, bool):
+                raise ValueError(f"bbox coordinate {idx} must be numeric.")
+            try:
+                fval = float(coord)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"bbox coordinate {idx} must be numeric.") from exc
+            if not math.isfinite(fval):
+                raise ValueError(f"bbox coordinate {idx} must be finite.")
+            parsed.append(fval)
+
+        x1, y1, x2, y2 = parsed
+        if abs(x2 - x1) < 10.0 or abs(y2 - y1) < 10.0:
+            raise ValueError("bbox width and height must each be at least 10 pixels.")
+        return parsed

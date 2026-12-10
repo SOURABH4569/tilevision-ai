@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { CompareSlider } from "./components/CompareSlider";
 import {
+  BoundingBox,
   FloorCanvas,
   FloorCorners,
   getDefaultFloorCorners,
@@ -29,6 +30,7 @@ import {
 
 type LayoutMode = "straight" | "brick" | "diagonal";
 type RotationAngle = 0 | 90 | 180 | 270;
+type FinishMode = "matte" | "satin" | "glossy";
 type ViewMode = "canvas" | "before-after" | "ab-compare" | "preview";
 type ActiveTileSlot = "A" | "B";
 
@@ -49,6 +51,12 @@ const LAYOUT_OPTIONS: { value: LayoutMode; label: string }[] = [
 
 const ROTATION_OPTIONS: RotationAngle[] = [0, 90, 180, 270];
 
+const FINISH_OPTIONS: { value: FinishMode; label: string }[] = [
+  { value: "matte", label: "Matte" },
+  { value: "satin", label: "Satin" },
+  { value: "glossy", label: "Glossy" },
+];
+
 const GROUT_SWATCHES = ["#E5E7EB", "#9CA3AF", "#6B7280", "#374151", "#D6C7B2"];
 
 function makePresetSelection(preset: TilePreset): TileSelection {
@@ -63,10 +71,11 @@ function makePresetSelection(preset: TilePreset): TileSelection {
 export function App() {
   const tilePresets = useMemo<TilePreset[]>(() => buildTilePresets(), []);
 
-  // Room state
+  // Room & furniture cutout state
   const [roomFile, setRoomFile] = useState<File | null>(null);
   const [roomUrl, setRoomUrl] = useState<string>("");
   const [corners, setCorners] = useState<FloorCorners | null>(null);
+  const [foregroundMaskFile, setForegroundMaskFile] = useState<File | null>(null);
 
   // Tile A (primary) & Tile B (comparison) state
   const [activeSlot, setActiveSlot] = useState<ActiveTileSlot>("A");
@@ -77,12 +86,14 @@ export function App() {
     makePresetSelection(tilePresets[1] ?? tilePresets[0])
   );
 
-  // Tiling & grout parameters
+  // Tiling, grout, finish & lighting parameters
   const [layout, setLayout] = useState<LayoutMode>("straight");
   const [rotation, setRotation] = useState<RotationAngle>(0);
   const [tileScale, setTileScale] = useState<number>(0.75);
   const [groutColor, setGroutColor] = useState<string>("#D1D5DB");
   const [groutThickness, setGroutThickness] = useState<number>(4);
+  const [finish, setFinish] = useState<FinishMode>("matte");
+  const [shadowIntensity, setShadowIntensity] = useState<number>(0.65);
 
   // Render output & UI state
   const [viewMode, setViewMode] = useState<ViewMode>("canvas");
@@ -134,6 +145,7 @@ export function App() {
     setErrorMsg(null);
     setRoomFile(file);
     setCorners(null);
+    setForegroundMaskFile(null);
     setRenderedUrlA("");
     setRenderedUrlB("");
     setViewMode("canvas");
@@ -146,6 +158,7 @@ export function App() {
       const { file, dataUrl } = await generateSampleRoomFile();
       setRoomFile(file);
       setCorners(null);
+      setForegroundMaskFile(null);
       setRenderedUrlA("");
       setRenderedUrlB("");
       setViewMode("canvas");
@@ -188,6 +201,47 @@ export function App() {
     return dataUrlToFile(preset.dataUrl, `${preset.id}.png`);
   };
 
+  const handleAutoSelectFurniture = useCallback(
+    async (bbox: BoundingBox): Promise<Blob> => {
+      if (!roomFile) {
+        const msg = "Upload a room image before using Magic Box Select.";
+        setErrorMsg(msg);
+        throw new Error(msg);
+      }
+
+      setErrorMsg(null);
+      const formData = new FormData();
+      formData.append("room_image", roomFile);
+      formData.append("bbox", JSON.stringify(bbox));
+
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/v1/auto-select-furniture`, {
+          method: "POST",
+          body: formData,
+        });
+        if (!response.ok) {
+          let message = `Auto-selection failed (HTTP ${response.status}).`;
+          try {
+            const payload = (await response.json()) as { detail?: string };
+            if (payload.detail) message = payload.detail;
+          } catch {
+            // Keep status-based fallback message
+          }
+          throw new Error(message);
+        }
+        return await response.blob();
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Unable to reach furniture segmentation service.";
+        setErrorMsg(message);
+        throw err;
+      }
+    },
+    [roomFile]
+  );
+
   const renderSingleFloor = async (
     targetRoomFile: File,
     targetTileFile: File,
@@ -202,6 +256,11 @@ export function App() {
     formData.append("grout_color", groutColor);
     formData.append("grout_thickness", String(groutThickness));
     formData.append("tile_scale", String(tileScale));
+    formData.append("shadow_intensity", String(shadowIntensity));
+    formData.append("finish", finish);
+    if (foregroundMaskFile) {
+      formData.append("foreground_mask", foregroundMaskFile);
+    }
 
     const response = await fetch(`${API_BASE_URL}/api/v1/render-floor`, {
       method: "POST",
@@ -647,6 +706,55 @@ export function App() {
                 <span>15 px (Wide)</span>
               </div>
             </div>
+
+            {/* Surface Finish */}
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                Surface Finish
+              </label>
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-950/70 p-1">
+                {FINISH_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setFinish(opt.value)}
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                      finish === opt.value
+                        ? "bg-cyan-500 text-slate-950 shadow-sm"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Shadow Realism */}
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label htmlFor="shadow-realism" className="font-medium text-slate-300">
+                  Shadow Realism
+                </label>
+                <span className="font-mono text-cyan-300">
+                  {Math.round(shadowIntensity * 100)}%
+                </span>
+              </div>
+              <input
+                id="shadow-realism"
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={shadowIntensity}
+                onChange={(e) => setShadowIntensity(Number(e.target.value))}
+                className="h-1.5 w-full cursor-pointer rounded-lg bg-slate-800"
+              />
+              <div className="mt-1 flex justify-between text-[10px] text-slate-500">
+                <span>0% (Flat)</span>
+                <span>100% (Deep Contact Shadows)</span>
+              </div>
+            </div>
           </section>
         </aside>
 
@@ -713,7 +821,9 @@ export function App() {
 
             <p className="text-xs text-slate-400">
               {viewMode === "canvas"
-                ? "Drag the 4 corner handles to outline the room floor"
+                ? foregroundMaskFile
+                  ? "Floor corners & furniture cutout ready for rendering"
+                  : "Outline wall corners & lift furniture on top"
                 : viewMode === "before-after"
                   ? "Drag slider between Original room and New Floor"
                   : viewMode === "ab-compare"
@@ -741,14 +851,16 @@ export function App() {
               </div>
             )}
 
-            {viewMode === "canvas" && (
+            <div className={viewMode === "canvas" ? "block" : "hidden"}>
               <FloorCanvas
                 imageUrl={roomUrl}
                 corners={corners}
                 onCornersChange={setCorners}
                 onNaturalSizeChange={handleNaturalSizeChange}
+                onMaskFileChange={setForegroundMaskFile}
+                onAutoSelectFurniture={handleAutoSelectFurniture}
               />
-            )}
+            </div>
 
             {viewMode === "before-after" && renderedUrlA && roomUrl && (
               <div className="flex flex-col gap-3">

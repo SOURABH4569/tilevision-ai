@@ -5,17 +5,27 @@ from __future__ import annotations
 import io
 
 import cv2
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
-from app.engine.homography import apply_floor_perspective
+from app.engine.homography import (
+    apply_floor_perspective,
+    auto_segment_furniture_grabcut,
+    decode_foreground_mask,
+)
 from app.engine.tiler import generate_tiled_surface
 from app.engine.validator import ImageValidationError, validate_and_decode_image
-from app.schemas import HealthResponse, RenderFloorParams, RoomValidationResponse
+from app.schemas import (
+    AutoSelectFurnitureParams,
+    HealthResponse,
+    RenderFloorParams,
+    RoomValidationResponse,
+)
 
-app = FastAPI(title="TileVision AI Engine", version="0.1.0")
+app = FastAPI(title="TileVision AI Engine", version="0.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,7 +53,7 @@ def _format_validation_error(exc: ValidationError) -> str:
 @app.get("/health", response_model=HealthResponse)
 def health_check() -> HealthResponse:
     """Return service health status."""
-    return HealthResponse(status="ok", engine="OpenCV Deterministic Pipeline v0.1")
+    return HealthResponse(status="ok", engine="OpenCV Deterministic Pipeline v0.2")
 
 
 @app.post("/api/v1/validate-room", response_model=RoomValidationResponse)
@@ -69,6 +79,41 @@ async def validate_room_image(file: UploadFile = File(...)) -> RoomValidationRes
     )
 
 
+@app.post("/api/v1/auto-select-furniture")
+async def auto_select_furniture(
+    room_image: UploadFile = File(...),
+    bbox: str = Form(...),
+) -> StreamingResponse:
+    """Segment furniture inside [x1, y1, x2, y2] via GrabCut and return a B&W mask PNG."""
+    try:
+        params = AutoSelectFurnitureParams(bbox=bbox)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=_format_validation_error(exc)) from exc
+
+    room_bytes = await room_image.read()
+    try:
+        room_bgr = validate_and_decode_image(
+            room_bytes, filename=room_image.filename or None
+        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid room_image: {exc}") from exc
+
+    try:
+        mask_u8 = auto_segment_furniture_grabcut(room_bgr, params.bbox, iterations=5)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    success, encoded = cv2.imencode(".png", mask_u8)
+    if not success:
+        raise HTTPException(status_code=500, detail="Failed to encode foreground mask PNG.")
+
+    return StreamingResponse(
+        io.BytesIO(encoded.tobytes()),
+        media_type="image/png",
+        headers={"Content-Disposition": 'inline; filename="foreground_mask.png"'},
+    )
+
+
 @app.post("/api/v1/render-floor")
 async def render_floor(
     room_image: UploadFile = File(...),
@@ -79,8 +124,11 @@ async def render_floor(
     grout_color: str = Form("#CCCCCC"),
     grout_thickness: int = Form(4),
     tile_scale: float = Form(1.0),
+    shadow_intensity: float = Form(0.6),
+    finish: str = Form("matte"),
+    foreground_mask: UploadFile | None = File(None),
 ) -> StreamingResponse:
-    """Render a tile texture onto 4 room floor corners and stream back a JPEG."""
+    """Render a tile texture under furniture with cutouts, contact shadows, and finish."""
     try:
         params = RenderFloorParams(
             corners=corners,
@@ -89,6 +137,8 @@ async def render_floor(
             grout_color=grout_color,
             grout_thickness=grout_thickness,
             tile_scale=tile_scale,
+            shadow_intensity=shadow_intensity,
+            finish=finish,
         )
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=_format_validation_error(exc)) from exc
@@ -111,6 +161,23 @@ async def render_floor(
         raise HTTPException(status_code=400, detail=f"Invalid tile_image: {exc}") from exc
 
     room_h, room_w = room_bgr.shape[:2]
+
+    fg_mask_arr: np.ndarray | None = None
+    if foreground_mask is not None:
+        mask_bytes = await foreground_mask.read()
+        if not mask_bytes:
+            raise HTTPException(status_code=400, detail="Invalid foreground_mask: empty file.")
+        try:
+            fg_mask_arr = decode_foreground_mask(
+                mask_bytes,
+                target_width=room_w,
+                target_height=room_h,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid foreground_mask: {exc}"
+            ) from exc
+
     canvas_side = min(max(room_w, room_h), MAX_CANVAS_SIDE)
 
     try:
@@ -127,6 +194,9 @@ async def render_floor(
             room_img=room_bgr,
             tiled_canvas=tiled_canvas,
             corners=params.corners,
+            foreground_mask=fg_mask_arr,
+            shadow_intensity=params.shadow_intensity,
+            finish=params.finish,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

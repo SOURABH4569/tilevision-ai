@@ -239,6 +239,64 @@ export async function generateSampleRoomFile(): Promise<{ file: File; dataUrl: s
   ctx.fillStyle = shadowGrad;
   ctx.fillRect(0, 355, w, h - 355);
 
+  // Modern sofa resting along back-left wall for Magic Box & under-furniture testing
+  ctx.fillStyle = "rgba(15, 23, 42, 0.28)";
+  ctx.beginPath();
+  ctx.ellipse(475, 438, 175, 18, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Sofa legs
+  ctx.fillStyle = "#3f2e21";
+  ctx.fillRect(322, 412, 10, 22);
+  ctx.fillRect(618, 412, 10, 22);
+
+  // Sofa backrest & cushions
+  ctx.fillStyle = "#334155";
+  ctx.beginPath();
+  ctx.roundRect(310, 275, 330, 105, 14);
+  ctx.fill();
+
+  ctx.fillStyle = "#475569";
+  ctx.beginPath();
+  ctx.roundRect(318, 332, 314, 52, 10);
+  ctx.fill();
+
+  // Sofa seat cushions & armrests
+  ctx.fillStyle = "#64748b";
+  ctx.beginPath();
+  ctx.roundRect(334, 336, 138, 40, 8);
+  ctx.roundRect(478, 336, 138, 40, 8);
+  ctx.fill();
+
+  ctx.fillStyle = "#3b495e";
+  ctx.beginPath();
+  ctx.roundRect(302, 315, 34, 102, 10);
+  ctx.roundRect(614, 315, 34, 102, 10);
+  ctx.fill();
+
+  // Accent throw pillow
+  ctx.fillStyle = "#d97706";
+  ctx.beginPath();
+  ctx.roundRect(344, 308, 42, 42, 8);
+  ctx.fill();
+
+  // Wooden coffee table in foreground
+  ctx.fillStyle = "rgba(15, 23, 42, 0.25)";
+  ctx.beginPath();
+  ctx.ellipse(480, 548, 115, 14, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#5c3d28";
+  ctx.fillRect(392, 496, 10, 48);
+  ctx.fillRect(558, 496, 10, 48);
+  ctx.fillRect(412, 488, 8, 34);
+  ctx.fillRect(540, 488, 8, 34);
+
+  ctx.fillStyle = "#8c5e3c";
+  ctx.beginPath();
+  ctx.roundRect(374, 474, 212, 24, 6);
+  ctx.fill();
+
   const dataUrl = canvas.toDataURL("image/png");
   const file = await dataUrlToFile(dataUrl, "sample-room.png");
   return { file, dataUrl };
