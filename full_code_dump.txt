@@ -1,0 +1,4049 @@
+﻿=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\backend\app\engine\auto_scene.py ===
+"""Automatic room scene analysis: SegFormer ADE20K floor/furniture segmentation
+and Depth Anything V2 + RANSAC perspective floor corner estimation.
+"""
+
+from __future__ import annotations
+
+import base64
+import logging
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from transformers import (
+    AutoImageProcessor,
+    AutoModelForDepthEstimation,
+    SegformerForSemanticSegmentation,
+    SegformerImageProcessor,
+)
+
+logger = logging.getLogger(__name__)
+
+SEGFORMER_MODEL_ID = "nvidia/segformer-b2-finetuned-ade-512-512"
+DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
+
+# ADE20K semantic label matching keywords
+_FLOOR_KEYWORDS = ("floor", "rug", "carpet")
+_FURNITURE_KEYWORDS = (
+    "sofa",
+    "couch",
+    "chair",
+    "armchair",
+    "seat",
+    "stool",
+    "table",
+    "desk",
+    "bed",
+    "ottoman",
+    "plant",
+    "pot",
+    "curtain",
+    "cabinet",
+    "bench",
+    "chest of drawers",
+    "bookcase",
+    "wardrobe",
+)
+
+
+@dataclass
+class _SceneModelBundle:
+    device: torch.device
+    seg_processor: SegformerImageProcessor
+    seg_model: SegformerForSemanticSegmentation
+    depth_processor: Any | None = None
+    depth_model: Any | None = None
+    floor_class_ids: tuple[int, ...] = ()
+    furniture_class_ids: tuple[int, ...] = ()
+
+
+_MODEL_LOCK = threading.Lock()
+_CACHED_MODELS: _SceneModelBundle | None = None
+
+
+def _resolve_ade20k_class_ids(
+    id2label: dict[int | str, str],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Map ADE20K config id2label names to floor and foreground furniture class IDs."""
+    floor_ids: list[int] = []
+    furniture_ids: list[int] = []
+
+    for raw_id, raw_label in id2label.items():
+        cls_id = int(raw_id)
+        label = str(raw_label).lower()
+        if any(kw in label for kw in _FLOOR_KEYWORDS):
+            floor_ids.append(cls_id)
+        elif any(kw in label for kw in _FURNITURE_KEYWORDS):
+            furniture_ids.append(cls_id)
+
+    return tuple(sorted(floor_ids)), tuple(sorted(furniture_ids))
+
+
+def load_scene_models(force_reload: bool = False) -> _SceneModelBundle:
+    """Load and globally cache SegFormer ADE20K and Depth Anything V2 models."""
+    global _CACHED_MODELS
+    if _CACHED_MODELS is not None and not force_reload:
+        return _CACHED_MODELS
+
+    with _MODEL_LOCK:
+        if _CACHED_MODELS is not None and not force_reload:
+            return _CACHED_MODELS
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        logger.info("Loading SegFormer (%s) on %s...", SEGFORMER_MODEL_ID, device)
+
+        seg_processor = SegformerImageProcessor.from_pretrained(SEGFORMER_MODEL_ID)
+        seg_model = SegformerForSemanticSegmentation.from_pretrained(SEGFORMER_MODEL_ID)
+        seg_model.to(device)
+        seg_model.eval()
+
+        floor_ids, furniture_ids = _resolve_ade20k_class_ids(seg_model.config.id2label)
+
+        depth_processor = None
+        depth_model = None
+        try:
+            logger.info("Loading Depth Anything V2 (%s) on %s...", DEPTH_MODEL_ID, device)
+            depth_processor = AutoImageProcessor.from_pretrained(DEPTH_MODEL_ID)
+            depth_model = AutoModelForDepthEstimation.from_pretrained(DEPTH_MODEL_ID)
+            depth_model.to(device)
+            depth_model.eval()
+        except Exception as exc:  # pragma: no cover - optional fallback path
+            logger.warning(
+                "Depth Anything V2 unavailable (%s); using floor contour + gradient RANSAC fallback.",
+                exc,
+            )
+
+        _CACHED_MODELS = _SceneModelBundle(
+            device=device,
+            seg_processor=seg_processor,
+            seg_model=seg_model,
+            depth_processor=depth_processor,
+            depth_model=depth_model,
+            floor_class_ids=floor_ids,
+            furniture_class_ids=furniture_ids,
+        )
+        return _CACHED_MODELS
+
+
+def _guided_filter_gray(
+    guide_gray: np.ndarray,
+    src_mask: np.ndarray,
+    radius: int = 6,
+    eps: float = 1e-3,
+) -> np.ndarray:
+    """Apply fast edge-preserving Guided Filter (or cv2.ximgproc.guidedFilter if present)."""
+    if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+        guide_u8 = np.clip(guide_gray * 255.0, 0, 255).astype(np.uint8)
+        filtered = cv2.ximgproc.guidedFilter(
+            guide=guide_u8,
+            src=src_mask.astype(np.float32),
+            radius=radius,
+            eps=eps * (255.0 ** 2),
+        )
+        return np.clip(filtered, 0.0, 1.0).astype(np.float32)
+
+    k = max(3, radius * 2 + 1)
+    guide_f = guide_gray.astype(np.float32)
+    src_f = src_mask.astype(np.float32)
+
+    mean_i = cv2.boxFilter(guide_f, cv2.CV_32F, (k, k))
+    mean_p = cv2.boxFilter(src_f, cv2.CV_32F, (k, k))
+    corr_ip = cv2.boxFilter(guide_f * src_f, cv2.CV_32F, (k, k))
+    cov_ip = corr_ip - mean_i * mean_p
+
+    mean_ii = cv2.boxFilter(guide_f * guide_f, cv2.CV_32F, (k, k))
+    var_i = mean_ii - mean_i * mean_i
+
+    a = cov_ip / (var_i + eps)
+    b = mean_p - a * mean_i
+
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, (k, k))
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, (k, k))
+    return np.clip(mean_a * guide_f + mean_b, 0.0, 1.0).astype(np.float32)
+
+
+def refine_mask_boundaries(
+    raw_mask: np.ndarray,
+    room_bgr: np.ndarray,
+    *,
+    close_kernel: int = 5,
+    guide_radius: int = 6,
+) -> np.ndarray:
+    """Refine segmentation boundaries via morphological closing and edge-preserving guided filter."""
+    binary = (raw_mask > 0).astype(np.uint8) * 255
+    if not np.any(binary):
+        return np.zeros(room_bgr.shape[:2], dtype=np.uint8)
+
+    k = max(3, close_kernel | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+
+    guide_gray = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    soft_mask = closed.astype(np.float32) / 255.0
+
+    refined_soft = _guided_filter_gray(guide_gray, soft_mask, radius=guide_radius, eps=1e-3)
+    refined_bin = np.where(refined_soft >= 0.48, 255, 0).astype(np.uint8)
+    return np.ascontiguousarray(refined_bin)
+
+
+def filter_floor_overlapping_furniture(
+    floor_mask: np.ndarray,
+    candidate_furniture_mask: np.ndarray,
+) -> np.ndarray:
+    """Keep only furniture components that rest on or overlap the floor footprint."""
+    if not np.any(candidate_furniture_mask) or not np.any(floor_mask):
+        return np.zeros_like(candidate_furniture_mask, dtype=np.uint8)
+
+    h, w = floor_mask.shape[:2]
+    dilate_px = max(21, (min(h, w) // 25) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
+    floor_zone = cv2.dilate((floor_mask > 0).astype(np.uint8), kernel)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (candidate_furniture_mask > 0).astype(np.uint8), connectivity=8
+    )
+
+    kept = np.zeros((h, w), dtype=np.uint8)
+    min_area = max(36, int(h * w * 0.0002))
+    for comp_id in range(1, num_labels):
+        if stats[comp_id, cv2.CC_STAT_AREA] < min_area:
+            continue
+        comp_mask = labels == comp_id
+        if np.any(floor_zone[comp_mask] > 0):
+            kept[comp_mask] = 255
+
+    return kept
+
+
+def _fit_ransac_plane(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    depths: np.ndarray,
+    iterations: int = 120,
+) -> tuple[float, float, float] | None:
+    """Fit depth(x, y) = a*x + b*y + c via deterministic RANSAC."""
+    n = len(xs)
+    if n < 20:
+        return None
+
+    rng = np.random.default_rng(42)
+    pts_mat = np.column_stack((xs, ys, np.ones(n, dtype=np.float64)))
+    depth_range = max(float(np.percentile(depths, 95) - np.percentile(depths, 5)), 1e-4)
+    inlier_thresh = 0.06 * depth_range
+
+    best_inliers: np.ndarray | None = None
+    best_count = -1
+
+    for _ in range(iterations):
+        sample_idx = rng.choice(n, size=3, replace=False)
+        a_sub = pts_mat[sample_idx]
+        d_sub = depths[sample_idx]
+        if abs(np.linalg.det(a_sub)) < 1e-6:
+            continue
+        coeffs = np.linalg.solve(a_sub, d_sub)
+        residuals = np.abs(pts_mat @ coeffs - depths)
+        inliers = residuals < inlier_thresh
+        count = int(np.sum(inliers))
+        if count > best_count:
+            best_count = count
+            best_inliers = inliers
+
+    if best_inliers is None or best_count < 10:
+        coeffs, _, _, _ = np.linalg.lstsq(pts_mat, depths, rcond=None)
+        return float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
+
+    coeffs, _, _, _ = np.linalg.lstsq(pts_mat[best_inliers], depths[best_inliers], rcond=None)
+    return float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
+
+
+def _fit_robust_edge_line(
+    ys: np.ndarray,
+    xs: np.ndarray,
+    is_left: bool,
+) -> tuple[float, float]:
+    """Fit x = slope * y + intercept along the outer envelope of floor scanlines."""
+    if len(ys) < 4:
+        x_const = float(np.median(xs))
+        return 0.0, x_const
+
+    # Bias slightly toward the outer envelope so occluded indentations don't pull walls inward
+    residual_scale = max(float(np.std(xs)), 8.0)
+    pts = np.column_stack((ys, xs)).astype(np.float32)
+    vx, vy, y0, x0 = cv2.fitLine(pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
+    if abs(float(vx)) < 1e-5:
+        slope = 0.0
+    else:
+        slope = float(vy / vx)
+    intercept = float(x0) - slope * float(y0)
+
+    # Re-fit on outer-envelope points (points not pulled inward by furniture)
+    predicted = slope * ys + intercept
+    diff = xs - predicted
+    if is_left:
+        outer_mask = diff <= residual_scale * 0.6
+    else:
+        outer_mask = diff >= -residual_scale * 0.6
+
+    if int(np.sum(outer_mask)) >= 4:
+        outer_pts = np.column_stack((ys[outer_mask], xs[outer_mask])).astype(np.float32)
+        vx2, vy2, y02, x02 = cv2.fitLine(outer_pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
+        if abs(float(vx2)) >= 1e-5:
+            slope = float(vy2 / vx2)
+            intercept = float(x02) - slope * float(y02)
+
+    return slope, intercept
+
+
+def estimate_perspective_corners(
+    floor_mask: np.ndarray,
+    furniture_mask: np.ndarray,
+    depth_map: np.ndarray | None = None,
+) -> list[list[float]]:
+    """Estimate wall-to-wall 4-point floor corners [TL, TR, BR, BL] using
+    floor contour geometry + depth-plane RANSAC vanishing/tilt estimation.
+    """
+    h, w = floor_mask.shape[:2]
+    floor_bin = (floor_mask > 0).astype(np.uint8)
+
+    if int(np.sum(floor_bin)) < 100:
+        # Safe trapezoidal fallback if no floor was detected
+        return [
+            [round(w * 0.18, 1), round(h * 0.55, 1)],
+            [round(w * 0.82, 1), round(h * 0.55, 1)],
+            [round(w * 0.96, 1), round(h * 0.96, 1)],
+            [round(w * 0.04, 1), round(h * 0.96, 1)],
+        ]
+
+    # Combine visible floor with lower furniture bases to recover occluded side footprints
+    ys_vis, xs_vis = np.where(floor_bin > 0)
+    y_top = float(np.percentile(ys_vis, 1.5))
+    y_bottom_vis = float(np.percentile(ys_vis, 99.0))
+    y_bottom = float(h - 1) if y_bottom_vis >= h * 0.92 else y_bottom_vis
+
+    # Ensure sensible vertical floor span
+    if y_bottom - y_top < max(30.0, h * 0.08):
+        y_top = max(0.0, y_bottom - max(40.0, h * 0.25))
+
+    # Build combined floor footprint restricted strictly below y_top for side wall envelope
+    combined = floor_bin.copy()
+    if np.any(furniture_mask > 0):
+        furn_bin = (furniture_mask > 0).astype(np.uint8)
+        furn_bin[: max(0, int(round(y_top))), :] = 0
+        combined = np.maximum(combined, furn_bin)
+
+    # Fit depth plane via RANSAC on visible floor pixels to capture horizon tilt
+    roll_slope = 0.0
+    if depth_map is not None and depth_map.shape[:2] == (h, w):
+        step = max(1, len(xs_vis) // 3000)
+        xs_sub = xs_vis[::step].astype(np.float64)
+        ys_sub = ys_vis[::step].astype(np.float64)
+        d_sub = depth_map[ys_vis[::step], xs_vis[::step]].astype(np.float64)
+        plane = _fit_ransac_plane(xs_sub, ys_sub, d_sub)
+        if plane is not None:
+            a_coef, b_coef, _ = plane
+            if abs(b_coef) > 1e-5:
+                # Slope dy/dx along constant depth iso-line (horizon tilt)
+                raw_roll = -a_coef / b_coef
+                roll_slope = float(np.clip(raw_roll, -0.12, 0.12))
+
+    # Extract outer left/right envelope per scanline inside [y_top, y_bottom]
+    scan_ys: list[float] = []
+    scan_lefts: list[float] = []
+    scan_rights: list[float] = []
+
+    y_start = max(0, int(round(y_top + (y_bottom - y_top) * 0.05)))
+    y_end = min(h - 1, int(round(y_bottom - (y_bottom - y_top) * 0.03)))
+    stride = max(1, (y_end - y_start) // 120)
+
+    for y in range(y_start, max(y_start + 1, y_end + 1), stride):
+        row_xs = np.where(combined[y] > 0)[0]
+        if len(row_xs) >= max(20, int(w * 0.08)):
+            scan_ys.append(float(y))
+            scan_lefts.append(float(row_xs[0]))
+            scan_rights.append(float(row_xs[-1]))
+
+    if len(scan_ys) >= 4:
+        ys_arr = np.asarray(scan_ys, dtype=np.float64)
+        left_slope, left_intercept = _fit_robust_edge_line(
+            ys_arr, np.asarray(scan_lefts, dtype=np.float64), is_left=True
+        )
+        right_slope, right_intercept = _fit_robust_edge_line(
+            ys_arr, np.asarray(scan_rights, dtype=np.float64), is_left=False
+        )
+        tl_x = left_slope * y_top + left_intercept
+        bl_x = left_slope * y_bottom + left_intercept
+        tr_x = right_slope * y_top + right_intercept
+        br_x = right_slope * y_bottom + right_intercept
+    else:
+        tl_x = float(np.percentile(xs_vis, 2))
+        tr_x = float(np.percentile(xs_vis, 98))
+        bl_x = tl_x
+        br_x = tr_x
+
+    # If the visible floor touches the left/right edges in foreground, clamp cleanly
+    pad_margin_x = w * 0.12
+    tl_x = float(np.clip(tl_x, -pad_margin_x, w + pad_margin_x))
+    tr_x = float(np.clip(tr_x, -pad_margin_x, w + pad_margin_x))
+    bl_x = float(np.clip(bl_x, -pad_margin_x, w + pad_margin_x))
+    br_x = float(np.clip(br_x, -pad_margin_x, w + pad_margin_x))
+
+    # Enforce proper left < right ordering
+    min_top_w = max(40.0, w * 0.12)
+    if tr_x - tl_x < min_top_w:
+        mid_top = (tl_x + tr_x) * 0.5
+        tl_x = mid_top - min_top_w * 0.5
+        tr_x = mid_top + min_top_w * 0.5
+
+    min_bot_w = max(60.0, w * 0.2)
+    if br_x - bl_x < min_bot_w:
+        mid_bot = (bl_x + br_x) * 0.5
+        bl_x = mid_bot - min_bot_w * 0.5
+        br_x = mid_bot + min_bot_w * 0.5
+
+    # Apply subtle horizon tilt from RANSAC depth plane to top wall edge
+    mid_top_x = (tl_x + tr_x) * 0.5
+    tl_y = float(np.clip(y_top + roll_slope * (tl_x - mid_top_x), 0.0, y_bottom - 30.0))
+    tr_y = float(np.clip(y_top + roll_slope * (tr_x - mid_top_x), 0.0, y_bottom - 30.0))
+
+    return [
+        [round(tl_x, 1), round(tl_y, 1)],
+        [round(tr_x, 1), round(tr_y, 1)],
+        [round(br_x, 1), round(y_bottom, 1)],
+        [round(bl_x, 1), round(y_bottom, 1)],
+    ]
+
+
+def encode_mask_png_b64(mask_u8: np.ndarray) -> str:
+    """Encode a single-channel uint8 mask as a base64 PNG string."""
+    success, encoded = cv2.imencode(".png", mask_u8)
+    if not success:
+        raise RuntimeError("Failed to encode segmentation mask as PNG.")
+    return base64.b64encode(encoded.tobytes()).decode("ascii")
+
+
+def analyze_room_masks_and_corners(
+    room_bgr: np.ndarray,
+    raw_floor_mask: np.ndarray,
+    raw_furniture_mask: np.ndarray,
+    depth_map: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Run boundary refinement, floor-overlap filtering, and perspective corner estimation."""
+    refined_floor = refine_mask_boundaries(raw_floor_mask, room_bgr)
+    overlapping_furniture = filter_floor_overlapping_furniture(
+        refined_floor, raw_furniture_mask
+    )
+    refined_furniture = refine_mask_boundaries(overlapping_furniture, room_bgr)
+
+    auto_corners = estimate_perspective_corners(
+        floor_mask=refined_floor,
+        furniture_mask=refined_furniture,
+        depth_map=depth_map,
+    )
+
+    return {
+        "auto_corners": auto_corners,
+        "floor_mask": refined_floor,
+        "furniture_mask": refined_furniture,
+        "floor_mask_b64": encode_mask_png_b64(refined_floor),
+        "furniture_mask_b64": encode_mask_png_b64(refined_furniture),
+    }
+
+
+def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
+    """Run SegFormer semantic segmentation and Depth Anything V2 auto-perspective on room_bgr."""
+    if not isinstance(room_bgr, np.ndarray) or room_bgr.size == 0:
+        raise ValueError("room_bgr must be a non-empty numpy array.")
+
+    bundle = load_scene_models()
+    room_h, room_w = room_bgr.shape[:2]
+    rgb_pil = Image.fromarray(cv2.cvtColor(room_bgr, cv2.COLOR_BGR2RGB))
+
+    # 1. SegFormer ADE20K semantic segmentation
+    seg_inputs = bundle.seg_processor(images=rgb_pil, return_tensors="pt")
+    seg_inputs = {k: v.to(bundle.device) for k, v in seg_inputs.items()}
+    with torch.no_grad():
+        seg_outputs = bundle.seg_model(**seg_inputs)
+        logits = seg_outputs.logits  # (1, num_classes, h_out, w_out)
+        upsampled = F.interpolate(
+            logits,
+            size=(room_h, room_w),
+            mode="bilinear",
+            align_corners=False,
+        )
+        pred_classes = upsampled.argmax(dim=1).squeeze(0).cpu().numpy()
+
+    raw_floor = np.isin(pred_classes, bundle.floor_class_ids).astype(np.uint8) * 255
+    raw_furniture = (
+        np.isin(pred_classes, bundle.furniture_class_ids).astype(np.uint8) * 255
+    )
+
+    # 2. Depth Anything V2 monocular depth estimation (optional if available)
+    depth_map: np.ndarray | None = None
+    if bundle.depth_processor is not None and bundle.depth_model is not None:
+        depth_inputs = bundle.depth_processor(images=rgb_pil, return_tensors="pt")
+        depth_inputs = {k: v.to(bundle.device) for k, v in depth_inputs.items()}
+        with torch.no_grad():
+            depth_outputs = bundle.depth_model(**depth_inputs)
+            predicted_depth = depth_outputs.predicted_depth
+            depth_resized = F.interpolate(
+                predicted_depth.unsqueeze(1),
+                size=(room_h, room_w),
+                mode="bicubic",
+                align_corners=False,
+            )
+            depth_map = depth_resized.squeeze().cpu().numpy().astype(np.float32)
+
+    result = analyze_room_masks_and_corners(
+        room_bgr=room_bgr,
+        raw_floor_mask=raw_floor,
+        raw_furniture_mask=raw_furniture,
+        depth_map=depth_map,
+    )
+    return {
+        "auto_corners": result["auto_corners"],
+        "floor_mask_b64": result["floor_mask_b64"],
+        "furniture_mask_b64": result["furniture_mask_b64"],
+        "width": room_w,
+        "height": room_h,
+    }
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\backend\app\engine\homography.py ===
+"""4-point perspective warp, foreground cutouts, contact shadows, finishes, and GrabCut."""
+
+from __future__ import annotations
+
+import io
+from typing import Literal, Sequence
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+FinishType = Literal["matte", "satin", "glossy"]
+
+
+def _normalize_bgr(img: np.ndarray, name: str) -> np.ndarray:
+    """Validate and normalize an input image to 3-channel uint8 BGR."""
+    if not isinstance(img, np.ndarray) or img.size == 0:
+        raise ValueError(f"{name} must be a non-empty numpy array.")
+
+    if img.ndim == 2:
+        bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.ndim == 3 and img.shape[2] == 3:
+        bgr = img
+    elif img.ndim == 3 and img.shape[2] == 4:
+        bgr = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    else:
+        raise ValueError(f"Unsupported {name} shape: {img.shape}.")
+
+    if bgr.dtype != np.uint8:
+        bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+    return bgr
+
+
+def _parse_corners(corners: Sequence[Sequence[float]] | np.ndarray) -> np.ndarray:
+    """Parse 4 [x, y] corner points (TL, TR, BR, BL) and validate non-degeneracy."""
+    pts = np.asarray(corners, dtype=np.float32)
+    if pts.shape != (4, 2) or not np.all(np.isfinite(pts)):
+        raise ValueError(
+            "corners must contain exactly 4 finite [x, y] points "
+            "[top-left, top-right, bottom-right, bottom-left]."
+        )
+
+    area = abs(cv2.contourArea(pts))
+    if area < 10.0:
+        raise ValueError("corners define a degenerate or near-zero-area polygon.")
+    return pts
+
+
+def decode_foreground_mask(
+    mask_bytes: bytes,
+    target_width: int,
+    target_height: int,
+) -> np.ndarray:
+    """Decode a PNG/image foreground mask into a float32 array in [0.0, 1.0].
+
+    Supports both:
+    - Opaque black-and-white mask PNGs (white = furniture foreground)
+    - Transparent RGBA brush-stroke PNGs (non-transparent pixels = furniture)
+    """
+    if not mask_bytes:
+        raise ValueError("foreground_mask payload is empty.")
+
+    try:
+        with Image.open(io.BytesIO(mask_bytes)) as img:
+            img.load()
+            img = ImageOps.exif_transpose(img)
+
+            if img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            ):
+                rgba = img.convert("RGBA")
+                alpha_arr = np.asarray(rgba.getchannel("A"), dtype=np.uint8)
+                # Transparent-canvas stroke masks have alpha < 250 outside strokes;
+                # opaque B&W masks saved as RGBA have alpha ~255 everywhere.
+                if int(alpha_arr.min()) < 250:
+                    raw_mask = alpha_arr.astype(np.float32) / 255.0
+                else:
+                    gray_arr = np.asarray(rgba.convert("L"), dtype=np.uint8)
+                    raw_mask = gray_arr.astype(np.float32) / 255.0
+            else:
+                gray_arr = np.asarray(img.convert("L"), dtype=np.uint8)
+                raw_mask = gray_arr.astype(np.float32) / 255.0
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
+        raise ValueError("Invalid or corrupted foreground_mask image.") from exc
+
+    if raw_mask.shape != (target_height, target_width):
+        raw_mask = cv2.resize(
+            raw_mask,
+            (target_width, target_height),
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+    return np.clip(raw_mask, 0.0, 1.0).astype(np.float32)
+
+
+def _normalize_foreground_mask(
+    foreground_mask: np.ndarray,
+    height: int,
+    width: int,
+    feather_sigma: float = 1.5,
+) -> np.ndarray:
+    """Normalize a 2D/3D foreground mask to shape (H, W, 1) with 1.5px edge feathering."""
+    if not isinstance(foreground_mask, np.ndarray) or foreground_mask.size == 0:
+        raise ValueError("foreground_mask must be a non-empty numpy array.")
+
+    if foreground_mask.ndim == 3:
+        if foreground_mask.shape[2] == 4:
+            alpha = foreground_mask[:, :, 3]
+            if float(alpha.min()) < 250.0:
+                mask = alpha.astype(np.float32)
+            else:
+                mask = cv2.cvtColor(foreground_mask[:, :, :3], cv2.COLOR_BGR2GRAY).astype(
+                    np.float32
+                )
+        elif foreground_mask.shape[2] == 3:
+            mask = cv2.cvtColor(foreground_mask, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        elif foreground_mask.shape[2] == 1:
+            mask = foreground_mask[:, :, 0].astype(np.float32)
+        else:
+            raise ValueError(f"Unsupported foreground_mask shape: {foreground_mask.shape}.")
+    elif foreground_mask.ndim == 2:
+        mask = foreground_mask.astype(np.float32)
+    else:
+        raise ValueError(f"Unsupported foreground_mask shape: {foreground_mask.shape}.")
+
+    if mask.max() > 1.0:
+        mask = mask / 255.0
+    mask = np.clip(mask, 0.0, 1.0)
+
+    if mask.shape != (height, width):
+        mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_LINEAR)
+
+    if feather_sigma > 0.0:
+        mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=feather_sigma, sigmaY=feather_sigma)
+        mask = np.clip(mask, 0.0, 1.0)
+
+    return mask[..., np.newaxis]
+
+
+def _create_antialiased_mask(
+    height: int,
+    width: int,
+    corners: np.ndarray,
+    feather_kernel: int = 5,
+) -> np.ndarray:
+    """Build a feathered, anti-aliased float32 polygon mask in [0.0, 1.0]."""
+    mask = np.zeros((height, width), dtype=np.uint8)
+    poly = np.round(corners).astype(np.int32).reshape((-1, 1, 2))
+    cv2.fillPoly(mask, [poly], 255, lineType=cv2.LINE_AA)
+
+    k = max(1, int(feather_kernel))
+    if k % 2 == 0:
+        k += 1
+    if k > 1:
+        mask = cv2.GaussianBlur(mask, (k, k), 0)
+
+    return (mask.astype(np.float32) / 255.0)[..., np.newaxis]
+
+
+def _apply_finish_and_luminance(
+    room_bgr: np.ndarray,
+    warped_bgr: np.ndarray,
+    mask_alpha: np.ndarray,
+    shadow_intensity: float = 0.6,
+    finish: FinishType = "matte",
+) -> np.ndarray:
+    """Preserve room floor shadows in LAB space and apply tile surface finish."""
+    normalized_finish = finish.strip().lower()
+    if normalized_finish not in ("matte", "satin", "glossy"):
+        raise ValueError(f"Unsupported finish '{finish}'. Allowed: matte, satin, glossy.")
+
+    floor_region = mask_alpha[:, :, 0] > 0.5
+    if not np.any(floor_region):
+        return warped_bgr
+
+    room_lab = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    warped_lab = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    room_l = room_lab[:, :, 0]
+
+    # Smooth the original floor luminance so broad lighting/shadows transfer
+    # without leaking high-frequency old floor textures (grain, old grout).
+    min_dim = min(room_bgr.shape[:2])
+    blur_k = max(15, (min_dim // 40) | 1)
+    illum_l = cv2.GaussianBlur(room_l, (blur_k, blur_k), 0)
+
+    baseline_l = float(np.percentile(illum_l[floor_region], 75))
+    baseline_l = max(baseline_l, 1.0)
+
+    rel_illum = np.clip(illum_l / baseline_l, 0.55, 1.15)
+    if shadow_intensity > 0.0:
+        factor = 1.0 + float(shadow_intensity) * (rel_illum - 1.0)
+        warped_lab[:, :, 0] = warped_lab[:, :, 0] * factor
+
+    # Apply surface finish specular reflection & micro-contrast
+    if normalized_finish != "matte":
+        tile_l = warped_lab[:, :, 0]
+        if normalized_finish == "satin":
+            spec_gain = 14.0
+            contrast_gain = 1.04
+        else:  # glossy
+            spec_gain = 30.0
+            contrast_gain = 1.09
+
+        # Highlight sheen driven by bright illumination zones in the room
+        highlight_map = np.clip((rel_illum - 0.82) / 0.33, 0.0, 1.0)
+        specular_lift = spec_gain * (highlight_map ** 1.4)
+        mean_l = float(np.mean(tile_l[floor_region]))
+        tile_l = mean_l + (tile_l - mean_l) * contrast_gain + specular_lift
+        warped_lab[:, :, 0] = tile_l
+
+    warped_lab[:, :, 0] = np.clip(warped_lab[:, :, 0], 0.0, 255.0)
+    return cv2.cvtColor(warped_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def _apply_contact_shadows(
+    floor_bgr: np.ndarray,
+    fg_alpha: np.ndarray,
+    shadow_intensity: float,
+) -> np.ndarray:
+    """Darken tiled floor pixels directly beneath foreground furniture edges."""
+    if shadow_intensity <= 0.0:
+        return floor_bgr
+
+    fg_binary = (fg_alpha[:, :, 0] > 0.35).astype(np.float32)
+    if not np.any(fg_binary):
+        return floor_bgr
+
+    min_dim = min(floor_bgr.shape[:2])
+    shift_px = max(3, min(8, min_dim // 160))
+    dilate_k = max(5, (min_dim // 120) | 1)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
+    dilated = cv2.dilate(fg_binary, kernel)
+
+    shift_matrix = np.float32([[1.0, 0.0, 0.0], [0.0, 1.0, float(shift_px)]])
+    shifted_down = cv2.warpAffine(
+        fg_binary,
+        shift_matrix,
+        (floor_bgr.shape[1], floor_bgr.shape[0]),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    )
+
+    contact_seed = np.clip(0.65 * shifted_down + 0.35 * dilated, 0.0, 1.0)
+    blur_sigma = max(4.0, min_dim / 140.0)
+    contact_ao = cv2.GaussianBlur(contact_seed, (0, 0), sigmaX=blur_sigma, sigmaY=blur_sigma)
+
+    # Keep shadow strictly outside the solid furniture body and smoothly fade outward
+    contact_halo = np.clip(contact_ao * (1.0 - fg_binary * 0.85), 0.0, 1.0)
+    darken_strength = 0.42 * float(np.clip(shadow_intensity, 0.0, 1.0))
+    shade_factor = (1.0 - darken_strength * contact_halo)[..., np.newaxis]
+
+    shaded = floor_bgr.astype(np.float32) * shade_factor
+    return np.clip(np.round(shaded), 0, 255).astype(np.uint8)
+
+
+def auto_segment_furniture_grabcut(
+    room_img: np.ndarray,
+    bbox: Sequence[float],
+    iterations: int = 5,
+) -> np.ndarray:
+    """Run cv2.grabCut inside [x1, y1, x2, y2] to return a clean B&W mask (0/255)."""
+    room_bgr = _normalize_bgr(room_img, "room_img")
+    room_h, room_w = room_bgr.shape[:2]
+
+    if len(bbox) != 4:
+        raise ValueError("bbox must contain exactly 4 coordinates: [x1, y1, x2, y2].")
+
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    x_min = int(np.floor(min(x1, x2)))
+    y_min = int(np.floor(min(y1, y2)))
+    x_max = int(np.ceil(max(x1, x2)))
+    y_max = int(np.ceil(max(y1, y2)))
+
+    # Clamp and keep at least 1px outside margin so GrabCut always has background samples
+    rect_x1 = max(1, min(x_min, room_w - 2))
+    rect_y1 = max(1, min(y_min, room_h - 2))
+    rect_x2 = min(room_w - 1, max(x_max, rect_x1 + 1))
+    rect_y2 = min(room_h - 1, max(y_max, rect_y1 + 1))
+
+    rect_w = rect_x2 - rect_x1
+    rect_h = rect_y2 - rect_y1
+    if rect_w < 10 or rect_h < 10:
+        raise ValueError(
+            "Bounding box must be at least 10x10 pixels inside the room image."
+        )
+
+    gc_mask = np.zeros((room_h, room_w), dtype=np.uint8)
+    bgd_model = np.zeros((1, 65), dtype=np.float64)
+    fgd_model = np.zeros((1, 65), dtype=np.float64)
+
+    cv2.grabCut(
+        room_bgr,
+        gc_mask,
+        (rect_x1, rect_y1, rect_w, rect_h),
+        bgd_model,
+        fgd_model,
+        max(1, int(iterations)),
+        cv2.GC_INIT_WITH_RECT,
+    )
+
+    binary_mask = np.where(
+        (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
+        255,
+        0,
+    ).astype(np.uint8)
+
+    # Light morphological clean-up to remove tiny 1px noise while keeping chair/sofa legs
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    binary_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
+    binary_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, kernel)
+
+    return np.ascontiguousarray(binary_mask)
+
+
+def apply_floor_perspective(
+    room_img: np.ndarray,
+    tiled_canvas: np.ndarray,
+    corners: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    foreground_mask: np.ndarray | None = None,
+    shadow_intensity: float = 0.6,
+    finish: FinishType = "matte",
+    feather_kernel: int = 5,
+    fg_feather_sigma: float = 1.5,
+) -> np.ndarray:
+    """Warp a flat tiled canvas onto 4 wall-to-wall floor corners and composite cleanly.
+
+    Args:
+        room_img: Target room photograph as OpenCV BGR ndarray.
+        tiled_canvas: Flat seamless tiled surface as OpenCV BGR ndarray.
+        corners: 4 [x, y] points ordered [top-left, top-right, bottom-right, bottom-left].
+        foreground_mask: Optional mask marking furniture sitting ON TOP of the floor.
+        shadow_intensity: Strength in [0, 1] for floor shadows & contact occlusion.
+        finish: Tile surface finish ('matte', 'satin', or 'glossy').
+        feather_kernel: Odd kernel size for anti-aliased floor boundary feathering.
+        fg_feather_sigma: Edge feather sigma (default 1.5px) for foreground cutout.
+
+    Returns:
+        Composited OpenCV BGR uint8 image with the same dimensions as room_img.
+    """
+    room_bgr = _normalize_bgr(room_img, "room_img")
+    tile_bgr = _normalize_bgr(tiled_canvas, "tiled_canvas")
+    dst_pts = _parse_corners(corners)
+
+    room_h, room_w = room_bgr.shape[:2]
+    tc_h, tc_w = tile_bgr.shape[:2]
+
+    src_pts = np.array(
+        [
+            [0.0, 0.0],
+            [float(tc_w - 1), 0.0],
+            [float(tc_w - 1), float(tc_h - 1)],
+            [0.0, float(tc_h - 1)],
+        ],
+        dtype=np.float32,
+    )
+
+    matrix = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    warped = cv2.warpPerspective(
+        tile_bgr,
+        matrix,
+        (room_w, room_h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+    floor_alpha = _create_antialiased_mask(
+        height=room_h,
+        width=room_w,
+        corners=dst_pts,
+        feather_kernel=feather_kernel,
+    )
+
+    relit_warped = _apply_finish_and_luminance(
+        room_bgr=room_bgr,
+        warped_bgr=warped,
+        mask_alpha=floor_alpha,
+        shadow_intensity=shadow_intensity,
+        finish=finish,
+    )
+
+    # Composite wall-to-wall tiled floor onto room background
+    composited = (
+        relit_warped.astype(np.float32) * floor_alpha
+        + room_bgr.astype(np.float32) * (1.0 - floor_alpha)
+    )
+    composited_uint8 = np.clip(np.round(composited), 0, 255).astype(np.uint8)
+
+    # Composite foreground furniture cutout + ambient contact shadow if provided
+    if foreground_mask is not None:
+        fg_alpha = _normalize_foreground_mask(
+            foreground_mask,
+            height=room_h,
+            width=room_w,
+            feather_sigma=fg_feather_sigma,
+        )
+        shaded_floor = _apply_contact_shadows(
+            floor_bgr=composited_uint8,
+            fg_alpha=fg_alpha,
+            shadow_intensity=shadow_intensity,
+        )
+        final_float = (
+            room_bgr.astype(np.float32) * fg_alpha
+            + shaded_floor.astype(np.float32) * (1.0 - fg_alpha)
+        )
+        return np.ascontiguousarray(np.clip(np.round(final_float), 0, 255).astype(np.uint8))
+
+    return np.ascontiguousarray(composited_uint8)
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\backend\app\engine\tiler.py ===
+"""Seamless tile layout, rotation, scaling, and crisp grout rendering engine."""
+
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+import cv2
+import numpy as np
+
+LayoutType = Literal["straight", "brick", "diagonal"]
+RotationAngle = Literal[0, 90, 180, 270]
+
+_ROTATION_FLAGS = {
+    90: cv2.ROTATE_90_CLOCKWISE,
+    180: cv2.ROTATE_180,
+    270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+}
+
+
+def parse_hex_color_bgr(hex_color: str) -> tuple[int, int, int]:
+    """Parse a hex color string (#RRGGBB or #RGB) into an OpenCV (B, G, R) tuple."""
+    if not isinstance(hex_color, str):
+        raise ValueError("grout_color must be a hex string.")
+
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) == 3:
+        cleaned = "".join(ch * 2 for ch in cleaned)
+    if len(cleaned) != 6:
+        raise ValueError(f"Invalid hex color '{hex_color}'. Expected #RRGGBB or #RGB.")
+
+    try:
+        r = int(cleaned[0:2], 16)
+        g = int(cleaned[2:4], 16)
+        b = int(cleaned[4:6], 16)
+    except ValueError as exc:
+        raise ValueError(f"Invalid hex color '{hex_color}'.") from exc
+
+    return (b, g, r)
+
+
+def _normalize_tile_image(tile_img: np.ndarray) -> np.ndarray:
+    """Ensure tile_img is a non-empty 3-channel uint8 BGR ndarray."""
+    if not isinstance(tile_img, np.ndarray) or tile_img.size == 0:
+        raise ValueError("tile_img must be a non-empty numpy array.")
+
+    if tile_img.ndim == 2:
+        bgr = cv2.cvtColor(tile_img, cv2.COLOR_GRAY2BGR)
+    elif tile_img.ndim == 3 and tile_img.shape[2] == 3:
+        bgr = tile_img
+    elif tile_img.ndim == 3 and tile_img.shape[2] == 4:
+        bgr = cv2.cvtColor(tile_img, cv2.COLOR_BGRA2BGR)
+    else:
+        raise ValueError(f"Unsupported tile_img shape: {tile_img.shape}.")
+
+    if bgr.dtype != np.uint8:
+        bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+    return bgr
+
+
+def _rotate_tile(tile_img: np.ndarray, rotation: int) -> np.ndarray:
+    """Rotate tile by 0, 90, 180, or 270 degrees clockwise without resampling."""
+    if rotation not in (0, 90, 180, 270):
+        raise ValueError(f"Unsupported rotation {rotation}. Allowed: 0, 90, 180, 270.")
+    if rotation == 0:
+        return tile_img
+    return cv2.rotate(tile_img, _ROTATION_FLAGS[rotation])
+
+
+def _scale_tile(tile_img: np.ndarray, tile_scale: float) -> np.ndarray:
+    """Scale tile preserving aspect ratio and SKU texture fidelity."""
+    if tile_scale <= 0:
+        raise ValueError("tile_scale must be greater than 0.")
+    if math.isclose(tile_scale, 1.0, rel_tol=1e-6):
+        return tile_img
+
+    h, w = tile_img.shape[:2]
+    new_w = max(1, int(round(w * tile_scale)))
+    new_h = max(1, int(round(h * tile_scale)))
+    interp = cv2.INTER_AREA if tile_scale < 1.0 else cv2.INTER_CUBIC
+    return cv2.resize(tile_img, (new_w, new_h), interpolation=interp)
+
+
+def _tile_periodic_pattern(
+    tile_bgr: np.ndarray,
+    target_width: int,
+    target_height: int,
+    grout_bgr: tuple[int, int, int],
+    grout_thickness: int,
+    brick_offset: bool,
+) -> np.ndarray:
+    """Build a seamless tiled surface of size (target_height, target_width, 3)."""
+    tile_h, tile_w = tile_bgr.shape[:2]
+    cell_w = tile_w + grout_thickness
+    cell_h = tile_h + grout_thickness
+
+    row_cell = np.empty((cell_h, cell_w, 3), dtype=np.uint8)
+    row_cell[:, :] = grout_bgr
+    row_cell[:tile_h, :tile_w] = tile_bgr
+
+    if brick_offset:
+        shifted_row = np.roll(row_cell, shift=cell_w // 2, axis=1)
+        unit = np.vstack((row_cell, shifted_row))
+    else:
+        unit = row_cell
+
+    unit_h, unit_w = unit.shape[:2]
+    reps_y = math.ceil(target_height / unit_h)
+    reps_x = math.ceil(target_width / unit_w)
+
+    tiled = np.tile(unit, (reps_y, reps_x, 1))
+    return np.ascontiguousarray(tiled[:target_height, :target_width])
+
+
+def generate_tiled_surface(
+    tile_img: np.ndarray,
+    canvas_size: tuple[int, int],
+    layout: str = "straight",
+    rotation: int = 0,
+    grout_color: str = "#CCCCCC",
+    grout_thickness: int = 4,
+    tile_scale: float = 1.0,
+) -> np.ndarray:
+    """Generate a seamless high-resolution tiled BGR canvas.
+
+    Args:
+        tile_img: Source tile image as OpenCV BGR ndarray.
+        canvas_size: Output (width, height) in pixels.
+        layout: 'straight' (or 'grid'), 'brick' (50% horizontal offset), or
+            'diagonal' (45-degree rotated grid).
+        rotation: Tile rotation in degrees (0, 90, 180, 270).
+        grout_color: Hex color string for grout lines (e.g., '#CCCCCC').
+        grout_thickness: Grout border width in pixels (>= 0).
+        tile_scale: Positive scale multiplier applied to the tile dimensions.
+
+    Returns:
+        Seamless tiled BGR numpy array of shape (height, width, 3).
+    """
+    if (
+        not isinstance(canvas_size, (tuple, list))
+        or len(canvas_size) != 2
+        or canvas_size[0] <= 0
+        or canvas_size[1] <= 0
+    ):
+        raise ValueError("canvas_size must be a (width, height) tuple of positive ints.")
+
+    target_w, target_h = int(canvas_size[0]), int(canvas_size[1])
+
+    if grout_thickness < 0:
+        raise ValueError("grout_thickness must be >= 0.")
+
+    normalized_layout = layout.strip().lower()
+    if normalized_layout == "grid":
+        normalized_layout = "straight"
+    if normalized_layout not in ("straight", "brick", "diagonal"):
+        raise ValueError(
+            f"Unsupported layout '{layout}'. Allowed: straight, brick, diagonal."
+        )
+
+    grout_bgr = parse_hex_color_bgr(grout_color)
+    tile_bgr = _normalize_tile_image(tile_img)
+    tile_bgr = _rotate_tile(tile_bgr, rotation)
+    tile_bgr = _scale_tile(tile_bgr, float(tile_scale))
+
+    if normalized_layout in ("straight", "brick"):
+        return _tile_periodic_pattern(
+            tile_bgr=tile_bgr,
+            target_width=target_w,
+            target_height=target_h,
+            grout_bgr=grout_bgr,
+            grout_thickness=grout_thickness,
+            brick_offset=(normalized_layout == "brick"),
+        )
+
+    # Diagonal: generate an oversized straight grid so a 45-degree rotation
+    # completely covers (target_w, target_h) without border gaps.
+    tile_h, tile_w = tile_bgr.shape[:2]
+    margin = 2 * (max(tile_w, tile_h) + grout_thickness)
+    diag_side = int(math.ceil((target_w + target_h) / math.sqrt(2.0))) + margin
+
+    oversized = _tile_periodic_pattern(
+        tile_bgr=tile_bgr,
+        target_width=diag_side,
+        target_height=diag_side,
+        grout_bgr=grout_bgr,
+        grout_thickness=grout_thickness,
+        brick_offset=False,
+    )
+
+    center = (diag_side / 2.0, diag_side / 2.0)
+    rot_matrix = cv2.getRotationMatrix2D(center, 45.0, 1.0)
+    rot_matrix[0, 2] += (target_w - diag_side) / 2.0
+    rot_matrix[1, 2] += (target_h - diag_side) / 2.0
+
+    rotated = cv2.warpAffine(
+        oversized,
+        rot_matrix,
+        (target_w, target_h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+    return np.ascontiguousarray(rotated)
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\backend\app\engine\validator.py ===
+"""Image format, size, and dimension checks with safe OpenCV BGR conversion."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+ALLOWED_PIL_FORMATS = {"JPEG", "PNG", "WEBP"}
+MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB
+MIN_RESOLUTION = (300, 300)  # (min_width, min_height)
+MAX_IMAGE_WIDTH = 2000
+
+
+class ImageValidationError(ValueError):
+    """Raised when an uploaded image fails validation."""
+
+
+def validate_image_metadata(filename: str, size_bytes: int) -> None:
+    """Validate uploaded image extension and file size."""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise ImageValidationError(
+            f"Unsupported image format for '{filename}'. Allowed: JPG, PNG, WEBP."
+        )
+    if size_bytes <= 0 or size_bytes > MAX_FILE_SIZE_BYTES:
+        raise ImageValidationError("Image size must be between 1 byte and 15 MB.")
+
+
+def _pil_to_bgr(img: Image.Image) -> np.ndarray:
+    """Convert a Pillow Image (handling EXIF orientation and alpha) to BGR ndarray."""
+    img = ImageOps.exif_transpose(img)
+
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        composited = Image.alpha_composite(background, rgba)
+        rgb = composited.convert("RGB")
+    elif img.mode != "RGB":
+        rgb = img.convert("RGB")
+    else:
+        rgb = img
+
+    rgb_array = np.asarray(rgb, dtype=np.uint8)
+    return cv2.cvtColor(rgb_array, cv2.COLOR_RGB2BGR)
+
+
+def validate_and_decode_image(
+    image_bytes: bytes,
+    filename: str | None = None,
+    *,
+    min_width: int = MIN_RESOLUTION[0],
+    min_height: int = MIN_RESOLUTION[1],
+    max_bytes: int = MAX_FILE_SIZE_BYTES,
+    max_width: int = MAX_IMAGE_WIDTH,
+) -> np.ndarray:
+    """Validate image bytes and decode into a resized OpenCV BGR numpy array.
+
+    Checks:
+    - Non-empty payload within ``max_bytes`` (default 15 MB)
+    - Allowed filename extension (if provided) and verified JPEG/PNG/WEBP format
+    - Minimum dimensions of ``min_width`` x ``min_height`` (default 300x300)
+    - Aspect-ratio-preserving downscale when width exceeds ``max_width`` (default 2000px)
+    """
+    if not image_bytes:
+        raise ImageValidationError("Image payload is empty.")
+    if len(image_bytes) > max_bytes:
+        raise ImageValidationError("Image size exceeds the 15 MB limit.")
+
+    if filename is not None:
+        validate_image_metadata(filename, len(image_bytes))
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img_format = (img.format or "").upper()
+            if img_format not in ALLOWED_PIL_FORMATS:
+                raise ImageValidationError(
+                    f"Unsupported image content format '{img_format or 'unknown'}'. "
+                    "Allowed: JPG, PNG, WEBP."
+                )
+            img.load()
+            bgr_img = _pil_to_bgr(img)
+    except ImageValidationError:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
+        raise ImageValidationError("Invalid or corrupted image file.") from exc
+
+    height, width = bgr_img.shape[:2]
+    if width < min_width or height < min_height:
+        raise ImageValidationError(
+            f"Image resolution {width}x{height} is below the minimum {min_width}x{min_height}."
+        )
+
+    if width > max_width:
+        scale = max_width / float(width)
+        new_height = max(1, int(round(height * scale)))
+        bgr_img = cv2.resize(bgr_img, (max_width, new_height), interpolation=cv2.INTER_AREA)
+
+    return np.ascontiguousarray(bgr_img)
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\backend\app\main.py ===
+"""FastAPI entry point and image rendering endpoints for TileVision AI."""
+
+from __future__ import annotations
+
+import io
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
+
+from app.engine.homography import (
+    apply_floor_perspective,
+    auto_segment_furniture_grabcut,
+    decode_foreground_mask,
+)
+from app.engine.tiler import generate_tiled_surface
+from app.engine.validator import ImageValidationError, validate_and_decode_image
+from app.schemas import (
+    AutoSelectFurnitureParams,
+    HealthResponse,
+    RenderFloorParams,
+    RoomValidationResponse,
+)
+
+app = FastAPI(title="TileVision AI Engine", version="0.2.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp"}
+MAX_CANVAS_SIDE = 2400
+JPEG_QUALITY = 92
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic ValidationError into a concise, readable message."""
+    messages: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        msg = err.get("msg", "Invalid value")
+        messages.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(messages) or "Invalid request parameters."
+
+
+@app.get("/health", response_model=HealthResponse)
+def health_check() -> HealthResponse:
+    """Return service health status."""
+    return HealthResponse(status="ok", engine="OpenCV Deterministic Pipeline v0.2")
+
+
+@app.post("/api/v1/validate-room", response_model=RoomValidationResponse)
+async def validate_room_image(file: UploadFile = File(...)) -> RoomValidationResponse:
+    """Validate an uploaded room image and return its dimensions."""
+    if file.content_type and file.content_type not in ALLOWED_TYPES:
+        raise HTTPException(status_code=400, detail="Only JPG, PNG, or WEBP allowed.")
+
+    contents = await file.read()
+    try:
+        room_bgr = validate_and_decode_image(contents, filename=file.filename or None)
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    height, width = room_bgr.shape[:2]
+    size_mb = len(contents) / (1024 * 1024)
+    return RoomValidationResponse(
+        filename=file.filename,
+        width=width,
+        height=height,
+        size_mb=round(size_mb, 2),
+        status="ready_for_floor_selection",
+    )
+
+
+@app.post("/api/v1/auto-select-furniture")
+async def auto_select_furniture(
+    room_image: UploadFile = File(...),
+    bbox: str = Form(...),
+) -> StreamingResponse:
+    """Segment furniture inside [x1, y1, x2, y2] via GrabCut and return a B&W mask PNG."""
+    try:
+        params = AutoSelectFurnitureParams(bbox=bbox)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=_format_validation_error(exc)) from exc
+
+    room_bytes = await room_image.read()
+    try:
+        room_bgr = validate_and_decode_image(
+            room_bytes, filename=room_image.filename or None
+        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid room_image: {exc}") from exc
+
+    try:
+        mask_u8 = auto_segment_furniture_grabcut(room_bgr, params.bbox, iterations=5)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    success, encoded = cv2.imencode(".png", mask_u8)
+    if not success:
+        raise HTTPException(status_code=500, detail="Failed to encode foreground mask PNG.")
+
+    return StreamingResponse(
+        io.BytesIO(encoded.tobytes()),
+        media_type="image/png",
+        headers={"Content-Disposition": 'inline; filename="foreground_mask.png"'},
+    )
+
+
+@app.post("/api/v1/render-floor")
+async def render_floor(
+    room_image: UploadFile = File(...),
+    tile_image: UploadFile = File(...),
+    corners: str = Form(...),
+    layout: str = Form("straight"),
+    rotation: int = Form(0),
+    grout_color: str = Form("#CCCCCC"),
+    grout_thickness: int = Form(4),
+    tile_scale: float = Form(1.0),
+    shadow_intensity: float = Form(0.6),
+    finish: str = Form("matte"),
+    foreground_mask: UploadFile | None = File(None),
+) -> StreamingResponse:
+    """Render a tile texture under furniture with cutouts, contact shadows, and finish."""
+    try:
+        params = RenderFloorParams(
+            corners=corners,
+            layout=layout,
+            rotation=rotation,
+            grout_color=grout_color,
+            grout_thickness=grout_thickness,
+            tile_scale=tile_scale,
+            shadow_intensity=shadow_intensity,
+            finish=finish,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=_format_validation_error(exc)) from exc
+
+    room_bytes = await room_image.read()
+    tile_bytes = await tile_image.read()
+
+    try:
+        room_bgr = validate_and_decode_image(
+            room_bytes, filename=room_image.filename or None
+        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid room_image: {exc}") from exc
+
+    try:
+        tile_bgr = validate_and_decode_image(
+            tile_bytes, filename=tile_image.filename or None
+        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid tile_image: {exc}") from exc
+
+    room_h, room_w = room_bgr.shape[:2]
+
+    fg_mask_arr: np.ndarray | None = None
+    if foreground_mask is not None:
+        mask_bytes = await foreground_mask.read()
+        if not mask_bytes:
+            raise HTTPException(status_code=400, detail="Invalid foreground_mask: empty file.")
+        try:
+            fg_mask_arr = decode_foreground_mask(
+                mask_bytes,
+                target_width=room_w,
+                target_height=room_h,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid foreground_mask: {exc}"
+            ) from exc
+
+    canvas_side = min(max(room_w, room_h), MAX_CANVAS_SIDE)
+
+    try:
+        tiled_canvas = generate_tiled_surface(
+            tile_img=tile_bgr,
+            canvas_size=(canvas_side, canvas_side),
+            layout=params.layout,
+            rotation=params.rotation,
+            grout_color=params.grout_color,
+            grout_thickness=params.grout_thickness,
+            tile_scale=params.tile_scale,
+        )
+        composited_bgr = apply_floor_perspective(
+            room_img=room_bgr,
+            tiled_canvas=tiled_canvas,
+            corners=params.corners,
+            foreground_mask=fg_mask_arr,
+            shadow_intensity=params.shadow_intensity,
+            finish=params.finish,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    success, encoded = cv2.imencode(
+        ".jpg",
+        composited_bgr,
+        [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY],
+    )
+    if not success:
+        raise HTTPException(status_code=500, detail="Failed to encode rendered image.")
+
+    return StreamingResponse(
+        io.BytesIO(encoded.tobytes()),
+        media_type="image/jpeg",
+        headers={"Content-Disposition": 'inline; filename="rendered_floor.jpg"'},
+    )
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\backend\app\schemas.py ===
+"""Pydantic request and response models for the TileVision AI API."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+LayoutMode = Literal["straight", "brick", "diagonal"]
+RotationDegrees = Literal[0, 90, 180, 270]
+FinishMode = Literal["matte", "satin", "glossy"]
+
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def _polygon_area(points: list[list[float]]) -> float:
+    """Compute polygon area using the shoelace formula."""
+    n = len(points)
+    area = 0.0
+    for i in range(n):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % n]
+        area += x1 * y2 - x2 * y1
+    return abs(area) * 0.5
+
+
+class HealthResponse(BaseModel):
+    """Health check response payload."""
+
+    status: str
+    engine: str
+
+
+class RoomValidationResponse(BaseModel):
+    """Response payload for room image pre-validation."""
+
+    filename: str | None
+    width: int
+    height: int
+    size_mb: float
+    status: str
+
+
+class RenderFloorParams(BaseModel):
+    """Validated parameters for POST /api/v1/render-floor."""
+
+    corners: list[list[float]] = Field(
+        ...,
+        min_length=4,
+        max_length=4,
+        description="Four [x, y] floor corners: [top-left, top-right, bottom-right, bottom-left].",
+    )
+    layout: LayoutMode = "straight"
+    rotation: RotationDegrees = 0
+    grout_color: str = "#CCCCCC"
+    grout_thickness: int = Field(default=4, ge=0, le=50)
+    tile_scale: float = Field(default=1.0, gt=0.0, le=10.0)
+    shadow_intensity: float = Field(default=0.6, ge=0.0, le=1.0)
+    finish: FinishMode = "matte"
+
+    @field_validator("layout", mode="before")
+    @classmethod
+    def _normalize_layout(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized == "grid":
+                return "straight"
+            return normalized
+        return value
+
+    @field_validator("finish", mode="before")
+    @classmethod
+    def _normalize_finish(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("corners", mode="before")
+    @classmethod
+    def _parse_corners(cls, value: object) -> list[list[float]]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("corners must be a valid JSON list of 4 [x, y] points.") from exc
+
+        if not isinstance(value, (list, tuple)) or len(value) != 4:
+            raise ValueError("corners must contain exactly 4 [x, y] points.")
+
+        parsed: list[list[float]] = []
+        for idx, pt in enumerate(value):
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise ValueError(f"Corner {idx} must be a [x, y] pair.")
+            x, y = pt
+            if isinstance(x, bool) or isinstance(y, bool):
+                raise ValueError(f"Corner {idx} coordinates must be numeric.")
+            try:
+                fx, fy = float(x), float(y)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Corner {idx} coordinates must be numeric.") from exc
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                raise ValueError(f"Corner {idx} coordinates must be finite numbers.")
+            parsed.append([fx, fy])
+
+        if _polygon_area(parsed) < 10.0:
+            raise ValueError("corners define a degenerate or collinear polygon.")
+
+        return parsed
+
+    @field_validator("grout_color")
+    @classmethod
+    def _validate_grout_color(cls, value: str) -> str:
+        cleaned = value.strip()
+        match = _HEX_COLOR_RE.match(cleaned)
+        if not match:
+            raise ValueError("grout_color must be a valid hex color (#RGB or #RRGGBB).")
+        hex_digits = match.group(1)
+        if len(hex_digits) == 3:
+            hex_digits = "".join(ch * 2 for ch in hex_digits)
+        return f"#{hex_digits.upper()}"
+
+
+class AutoSelectFurnitureParams(BaseModel):
+    """Validated bounding box parameters for POST /api/v1/auto-select-furniture."""
+
+    bbox: list[float] = Field(
+        ...,
+        min_length=4,
+        max_length=4,
+        description="Bounding box coordinates [x1, y1, x2, y2].",
+    )
+
+    @field_validator("bbox", mode="before")
+    @classmethod
+    def _parse_bbox(cls, value: object) -> list[float]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("bbox must be a valid JSON list [x1, y1, x2, y2].") from exc
+
+        if not isinstance(value, (list, tuple)) or len(value) != 4:
+            raise ValueError("bbox must contain exactly 4 numbers: [x1, y1, x2, y2].")
+
+        parsed: list[float] = []
+        for idx, coord in enumerate(value):
+            if isinstance(coord, bool):
+                raise ValueError(f"bbox coordinate {idx} must be numeric.")
+            try:
+                fval = float(coord)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"bbox coordinate {idx} must be numeric.") from exc
+            if not math.isfinite(fval):
+                raise ValueError(f"bbox coordinate {idx} must be finite.")
+            parsed.append(fval)
+
+        x1, y1, x2, y2 = parsed
+        if abs(x2 - x1) < 10.0 or abs(y2 - y1) < 10.0:
+            raise ValueError("bbox width and height must each be at least 10 pixels.")
+        return parsed
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\backend\requirements.txt ===
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+cloudpickle==3.1.3
+colorama==0.4.6
+fastapi==0.166.0
+filelock==4.4.2
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.2
+httpcore2==2.18.1
+httptools==0.9.0
+httpx2==2.18.1
+huggingface_hub==2.7.0
+idna==3.21
+Jinja2==3.1.6
+joblib==1.6.0
+kernels==0.19.1
+markdown-it-py==4.3.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+narwhals==2.31.0
+networkx==3.7
+numpy==2.5.5
+opencv-python==5.1.0.95
+opentelemetry-api==1.46.1
+packaging==26.4
+pillow==13.0.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.21.0
+python-dotenv==1.2.4
+python-multipart==0.0.34
+PyYAML==6.0.4
+regex==2026.12.8
+rich==15.0.0
+safetensors==0.8.0
+scikit-learn==1.10.0
+scipy==1.18.1
+setuptools==84.2.1
+shellingham==1.5.4
+starlette==1.10.0
+sympy==1.14.0
+threadpoolctl==3.8.0
+timm==1.0.32
+tokenizers==0.23.3
+tomlkit==0.15.3
+torch==2.15.0
+torchvision==0.29.2
+tqdm==4.70.1
+transformers==5.27.0
+truststore==0.10.5
+typer==0.29.3
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.56.0
+watchfiles==1.3.0
+websockets==17.4
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\frontend\src\components\CompareSlider.tsx ===
+import React, { useRef, useState } from "react";
+import { MoveHorizontal } from "lucide-react";
+
+export interface CompareSliderProps {
+  leftUrl: string;
+  rightUrl: string;
+  leftLabel?: string;
+  rightLabel?: string;
+  leftSubLabel?: string;
+  rightSubLabel?: string;
+  initialPosition?: number;
+}
+
+/**
+ * Interactive vertical split-screen comparison slider supporting mouse & touch dragging.
+ * Left side reveals `leftUrl` from 0%..position%; right side reveals `rightUrl`.
+ */
+export const CompareSlider: React.FC<CompareSliderProps> = ({
+  leftUrl,
+  rightUrl,
+  leftLabel = "Original",
+  rightLabel = "New Floor",
+  leftSubLabel,
+  rightSubLabel,
+  initialPosition = 50,
+}) => {
+  const [position, setPosition] = useState<number>(initialPosition);
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+
+  const updateFromClientX = (clientX: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+    setPosition(Math.round(pct * 10) / 10);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsDragging(true);
+    updateFromClientX(e.clientX);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
+    updateFromClientX(e.clientX);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isDragging) {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      setIsDragging(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-center rounded-xl border border-slate-800 bg-slate-950/60 p-2">
+        {/* Shrink-wrap stage to the exact rendered image bounds for accurate 0-100% wipe */}
+        <div
+          ref={stageRef}
+          role="slider"
+          tabIndex={0}
+          aria-label={`Comparison slider between ${leftLabel} and ${rightLabel}`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(position)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") setPosition((p) => Math.max(0, p - 2));
+            if (e.key === "ArrowRight") setPosition((p) => Math.min(100, p + 2));
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          className="relative inline-block max-w-full cursor-ew-resize touch-none select-none overflow-hidden rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-500/60"
+        >
+          {/* Base layer (Right side): New Floor / Tile B */}
+          <img
+            src={rightUrl}
+            alt={rightLabel}
+            draggable={false}
+            className="block max-h-[560px] w-auto max-w-full object-contain"
+          />
+
+          {/* Clipped overlay (Left side): Original / Tile A */}
+          <div
+            className="pointer-events-none absolute inset-0 overflow-hidden"
+            style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }}
+          >
+            <img
+              src={leftUrl}
+              alt={leftLabel}
+              draggable={false}
+              className="block h-full w-full object-contain"
+            />
+          </div>
+
+          {/* Left badge */}
+          <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-1.5 rounded-md bg-slate-950/85 px-2.5 py-1 text-xs font-semibold text-slate-100 shadow ring-1 ring-white/15 backdrop-blur-sm">
+            <span>{leftLabel}</span>
+            {leftSubLabel && (
+              <span className="font-normal text-slate-400">Â· {leftSubLabel}</span>
+            )}
+          </div>
+
+          {/* Right badge */}
+          <div className="pointer-events-none absolute right-3 top-3 flex items-center gap-1.5 rounded-md bg-cyan-950/90 px-2.5 py-1 text-xs font-semibold text-cyan-200 shadow ring-1 ring-cyan-400/35 backdrop-blur-sm">
+            <span>{rightLabel}</span>
+            {rightSubLabel && (
+              <span className="font-normal text-cyan-300/80">Â· {rightSubLabel}</span>
+            )}
+          </div>
+
+          {/* Vertical divider + draggable handle */}
+          <div
+            className="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_10px_rgba(0,0,0,0.85)]"
+            style={{ left: `${position}%` }}
+          >
+            <div
+              className={`absolute left-1/2 top-1/2 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-cyan-500 text-slate-950 shadow-xl transition-transform ${
+                isDragging ? "scale-110" : ""
+              }`}
+            >
+              <MoveHorizontal className="h-4 w-4" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Accessible scrub bar */}
+      <div className="flex items-center gap-3 px-1">
+        <span className="text-xs font-medium text-slate-300">{leftLabel}</span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={0.5}
+          value={position}
+          onChange={(e) => setPosition(Number(e.target.value))}
+          aria-label={`Wipe position between ${leftLabel} and ${rightLabel}`}
+          className="h-1.5 flex-1 cursor-pointer rounded-lg bg-slate-800"
+        />
+        <span className="w-11 text-right font-mono text-[11px] text-slate-400">
+          {Math.round(position)}%
+        </span>
+        <span className="text-xs font-medium text-cyan-300">{rightLabel}</span>
+      </div>
+    </div>
+  );
+};
+
+export default CompareSlider;
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\frontend\src\components\FloorCanvas.tsx ===
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  BoxSelect,
+  Eraser,
+  Info,
+  Loader2,
+  Paintbrush,
+  PencilRuler,
+  RotateCcw,
+  Trash2,
+  Undo2,
+} from "lucide-react";
+
+export type CornerTuple = [number, number];
+export type FloorCorners = [CornerTuple, CornerTuple, CornerTuple, CornerTuple];
+export type BoundingBox = [number, number, number, number];
+type StageMode = "corners" | "furniture";
+type FurnitureTool = "magic-box" | "brush" | "eraser";
+
+export interface FloorCanvasProps {
+  imageUrl?: string;
+  corners: FloorCorners | null;
+  onCornersChange: (corners: FloorCorners) => void;
+  onNaturalSizeChange?: (size: { width: number; height: number }) => void;
+  onMaskFileChange?: (maskFile: File | null) => void;
+  onAutoSelectFurniture?: (bbox: BoundingBox) => Promise<Blob>;
+}
+
+const HANDLE_META = [
+  { label: "TL", name: "Top-Left", color: "#06B6D4" },
+  { label: "TR", name: "Top-Right", color: "#F59E0B" },
+  { label: "BR", name: "Bottom-Right", color: "#10B981" },
+  { label: "BL", name: "Bottom-Left", color: "#F43F5E" },
+] as const;
+
+const HANDLE_RADIUS = 10;
+const HIT_RADIUS = 24;
+const MAX_UNDO_STEPS = 20;
+const MASK_FILL_COLOR = "#0ea5e9"; // Translucent blue/cyan highlight when blended at ~45% alpha
+
+export function getDefaultFloorCorners(width: number, height: number): FloorCorners {
+  return [
+    [Math.round(width * 0.2), Math.round(height * 0.55)],
+    [Math.round(width * 0.8), Math.round(height * 0.55)],
+    [Math.round(width * 0.94), Math.round(height * 0.94)],
+    [Math.round(width * 0.06), Math.round(height * 0.94)],
+  ];
+}
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+export const FloorCanvas: React.FC<FloorCanvasProps> = ({
+  imageUrl,
+  corners,
+  onCornersChange,
+  onNaturalSizeChange,
+  onMaskFileChange,
+  onAutoSelectFurniture,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imageRef = useRef<HTMLImageElement | null>(null);
+
+  // Offscreen mask canvas maintained at exact natural image resolution
+  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const undoStackRef = useRef<ImageData[]>([]);
+  const lastStrokePtRef = useRef<CornerTuple | null>(null);
+
+  const [stageMode, setStageMode] = useState<StageMode>("corners");
+  const [furnitureTool, setFurnitureTool] = useState<FurnitureTool>("magic-box");
+  const [brushSize, setBrushSize] = useState<number>(28);
+  const [undoCount, setUndoCount] = useState<number>(0);
+  const [hasMask, setHasMask] = useState<boolean>(false);
+  const [maskVersion, setMaskVersion] = useState<number>(0);
+  const [isAutoSelecting, setIsAutoSelecting] = useState<boolean>(false);
+
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [displaySize, setDisplaySize] = useState<{ width: number; height: number }>({
+    width: 640,
+    height: 420,
+  });
+
+  // Interaction states
+  const [activeHandle, setActiveHandle] = useState<number | null>(null);
+  const [hoverHandle, setHoverHandle] = useState<number | null>(null);
+  const [isBrushing, setIsBrushing] = useState<boolean>(false);
+  const [hoverNaturalPt, setHoverNaturalPt] = useState<CornerTuple | null>(null);
+  const [boxDragStart, setBoxDragStart] = useState<CornerTuple | null>(null);
+  const [boxDragCurrent, setBoxDragCurrent] = useState<CornerTuple | null>(null);
+
+  const recomputeDisplaySize = useCallback((natWidth: number, natHeight: number) => {
+    const container = containerRef.current;
+    const availWidth = container ? Math.max(260, container.clientWidth) : 640;
+    const maxHeight = 560;
+
+    const scaleByWidth = availWidth / natWidth;
+    const scaleByHeight = maxHeight / natHeight;
+    const scale = Math.min(scaleByWidth, scaleByHeight);
+
+    setDisplaySize({
+      width: Math.max(1, Math.round(natWidth * scale)),
+      height: Math.max(1, Math.round(natHeight * scale)),
+    });
+  }, []);
+
+  const syncMaskExport = useCallback(() => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas) {
+      setHasMask(false);
+      onMaskFileChange?.(null);
+      return;
+    }
+
+    const ctx = maskCanvas.getContext("2d");
+    if (!ctx) return;
+
+    const { data } = ctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height);
+    let anyOpaque = false;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 10) {
+        anyOpaque = true;
+        break;
+      }
+    }
+
+    setHasMask(anyOpaque);
+    if (!anyOpaque) {
+      onMaskFileChange?.(null);
+      return;
+    }
+
+    maskCanvas.toBlob((blob) => {
+      if (!blob) {
+        onMaskFileChange?.(null);
+        return;
+      }
+      onMaskFileChange?.(new File([blob], "foreground_mask.png", { type: "image/png" }));
+    }, "image/png");
+  }, [onMaskFileChange]);
+
+  const pushUndoSnapshot = useCallback(() => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas) return;
+    const ctx = maskCanvas.getContext("2d");
+    if (!ctx) return;
+    const snap = ctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height);
+    const nextStack = [...undoStackRef.current, snap].slice(-MAX_UNDO_STEPS);
+    undoStackRef.current = nextStack;
+    setUndoCount(nextStack.length);
+  }, []);
+
+  // Load room image and reset offscreen mask canvas whenever imageUrl changes
+  useEffect(() => {
+    if (!imageUrl) {
+      imageRef.current = null;
+      maskCanvasRef.current = null;
+      undoStackRef.current = [];
+      setUndoCount(0);
+      setHasMask(false);
+      setNaturalSize(null);
+      onMaskFileChange?.(null);
+      return;
+    }
+
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      imageRef.current = img;
+      const size = { width: img.naturalWidth, height: img.naturalHeight };
+      setNaturalSize(size);
+      onNaturalSizeChange?.(size);
+      recomputeDisplaySize(size.width, size.height);
+
+      const offscreen = document.createElement("canvas");
+      offscreen.width = size.width;
+      offscreen.height = size.height;
+      maskCanvasRef.current = offscreen;
+      undoStackRef.current = [];
+      setUndoCount(0);
+      setHasMask(false);
+      setMaskVersion((v) => v + 1);
+      onMaskFileChange?.(null);
+    };
+    img.src = imageUrl;
+
+    return () => {
+      cancelled = true;
+    };
+  }, [imageUrl, onMaskFileChange, onNaturalSizeChange, recomputeDisplaySize]);
+
+  // Observe container resize
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !naturalSize) return;
+
+    const observer = new ResizeObserver(() => {
+      if (container.clientWidth > 0) {
+        recomputeDisplaySize(naturalSize.width, naturalSize.height);
+      }
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [naturalSize, recomputeDisplaySize]);
+
+  // Render room photo, translucent furniture cutout mask, floor polygon/handles, and active tool overlay
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const img = imageRef.current;
+    if (!canvas || !img || !naturalSize) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const { width: dispW, height: dispH } = displaySize;
+    canvas.width = Math.round(dispW * dpr);
+    canvas.height = Math.round(dispH * dpr);
+    canvas.style.width = `${dispW}px`;
+    canvas.style.height = `${dispH}px`;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, dispW, dispH);
+    ctx.drawImage(img, 0, 0, dispW, dispH);
+
+    const scaleX = dispW / naturalSize.width;
+    const scaleY = dispH / naturalSize.height;
+
+    // Draw translucent furniture cutout overlay if present
+    const maskCanvas = maskCanvasRef.current;
+    if (maskCanvas) {
+      ctx.save();
+      ctx.globalAlpha = stageMode === "furniture" ? 0.52 : 0.3;
+      ctx.drawImage(maskCanvas, 0, 0, dispW, dispH);
+      ctx.restore();
+    }
+
+    // Draw floor polygon & corner handles
+    if (corners) {
+      const pts = corners.map(([nx, ny]) => [nx * scaleX, ny * scaleY] as const);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i][0], pts[i][1]);
+      }
+      ctx.closePath();
+      ctx.fillStyle =
+        stageMode === "corners"
+          ? "rgba(6, 182, 212, 0.22)"
+          : "rgba(6, 182, 212, 0.08)";
+      ctx.fill();
+
+      if (stageMode === "corners") {
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        ctx.lineTo(pts[2][0], pts[2][1]);
+        ctx.moveTo(pts[1][0], pts[1][1]);
+        ctx.lineTo(pts[3][0], pts[3][1]);
+        ctx.stroke();
+      }
+
+      ctx.setLineDash(stageMode === "corners" ? [] : [5, 4]);
+      ctx.strokeStyle = stageMode === "corners" ? "#ffffff" : "rgba(255, 255, 255, 0.5)";
+      ctx.lineWidth = stageMode === "corners" ? 2.5 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i][0], pts[i][1]);
+      }
+      ctx.closePath();
+      ctx.stroke();
+
+      if (stageMode === "corners") {
+        ctx.strokeStyle = "rgba(6, 182, 212, 0.9)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      if (stageMode === "corners") {
+        pts.forEach(([dx, dy], idx) => {
+          const meta = HANDLE_META[idx];
+          const isFocused = activeHandle === idx || hoverHandle === idx;
+          const radius = isFocused ? HANDLE_RADIUS + 3 : HANDLE_RADIUS;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(dx, dy, radius + 3, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(dx, dy, radius, 0, Math.PI * 2);
+          ctx.fillStyle = meta.color;
+          ctx.fill();
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = "#ffffff";
+          ctx.stroke();
+
+          ctx.font = "600 11px ui-sans-serif, system-ui, sans-serif";
+          const textWidth = ctx.measureText(meta.label).width;
+          const pillW = textWidth + 10;
+          const pillH = 18;
+          const offsetY = idx < 2 ? -radius - pillH - 6 : radius + 6;
+          const pillX = clamp(dx - pillW / 2, 4, dispW - pillW - 4);
+          const pillY = clamp(dy + offsetY, 4, dispH - pillH - 4);
+
+          ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, 5);
+          ctx.fill();
+          ctx.strokeStyle = meta.color;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          ctx.fillStyle = "#f8fafc";
+          ctx.textBaseline = "middle";
+          ctx.fillText(meta.label, pillX + 5, pillY + pillH / 2 + 0.5);
+          ctx.restore();
+        });
+      }
+    }
+
+    // Draw Magic Box selection rectangle while dragging
+    if (stageMode === "furniture" && furnitureTool === "magic-box" && boxDragStart && boxDragCurrent) {
+      const x1 = Math.min(boxDragStart[0], boxDragCurrent[0]) * scaleX;
+      const y1 = Math.min(boxDragStart[1], boxDragCurrent[1]) * scaleY;
+      const w = Math.abs(boxDragCurrent[0] - boxDragStart[0]) * scaleX;
+      const h = Math.abs(boxDragCurrent[1] - boxDragStart[1]) * scaleY;
+
+      ctx.save();
+      ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
+      ctx.fillRect(x1, y1, w, h);
+      ctx.strokeStyle = "#10b981";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(x1, y1, w, h);
+
+      const natW = Math.round(Math.abs(boxDragCurrent[0] - boxDragStart[0]));
+      const natH = Math.round(Math.abs(boxDragCurrent[1] - boxDragStart[1]));
+      const badge = `${natW} Ã— ${natH} px`;
+      ctx.setLineDash([]);
+      ctx.font = "600 11px ui-sans-serif, system-ui, sans-serif";
+      const tw = ctx.measureText(badge).width;
+      const bx = clamp(x1, 4, dispW - tw - 16);
+      const by = clamp(y1 - 24, 4, dispH - 22);
+      ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw + 12, 20, 5);
+      ctx.fill();
+      ctx.fillStyle = "#6ee7b7";
+      ctx.textBaseline = "middle";
+      ctx.fillText(badge, bx + 6, by + 10);
+      ctx.restore();
+    }
+
+    // Draw live Brush / Eraser cursor ring
+    if (
+      stageMode === "furniture" &&
+      (furnitureTool === "brush" || furnitureTool === "eraser") &&
+      hoverNaturalPt
+    ) {
+      const cx = hoverNaturalPt[0] * scaleX;
+      const cy = hoverNaturalPt[1] * scaleY;
+      const dispRadius = Math.max(2, (brushSize / 2) * scaleX);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, dispRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = furnitureTool === "brush" ? "#38bdf8" : "#fb7185";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }, [
+    corners,
+    displaySize,
+    naturalSize,
+    activeHandle,
+    hoverHandle,
+    stageMode,
+    furnitureTool,
+    maskVersion,
+    boxDragStart,
+    boxDragCurrent,
+    hoverNaturalPt,
+    brushSize,
+  ]);
+
+  const clientToNatural = (clientX: number, clientY: number): CornerTuple | null => {
+    const canvas = canvasRef.current;
+    if (!canvas || !naturalSize) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const rx = clamp(clientX - rect.left, 0, rect.width);
+    const ry = clamp(clientY - rect.top, 0, rect.height);
+    const nx = Math.round((rx / rect.width) * naturalSize.width);
+    const ny = Math.round((ry / rect.height) * naturalSize.height);
+    return [nx, ny];
+  };
+
+  const findHitHandle = (clientX: number, clientY: number): number | null => {
+    const canvas = canvasRef.current;
+    if (!canvas || !corners || !naturalSize) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const scaleX = rect.width / naturalSize.width;
+    const scaleY = rect.height / naturalSize.height;
+
+    let closestIdx: number | null = null;
+    let closestDist = HIT_RADIUS;
+
+    corners.forEach(([nx, ny], idx) => {
+      const dx = nx * scaleX - px;
+      const dy = ny * scaleY - py;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= closestDist) {
+        closestDist = dist;
+        closestIdx = idx;
+      }
+    });
+    return closestIdx;
+  };
+
+  const paintStrokeSegment = (fromPt: CornerTuple, toPt: CornerTuple, erase: boolean) => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas) return;
+    const ctx = maskCanvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = erase ? "destination-out" : "source-over";
+    ctx.strokeStyle = MASK_FILL_COLOR;
+    ctx.fillStyle = MASK_FILL_COLOR;
+    ctx.lineWidth = brushSize;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    ctx.beginPath();
+    ctx.moveTo(fromPt[0], fromPt[1]);
+    ctx.lineTo(toPt[0], toPt[1]);
+    ctx.stroke();
+
+    if (fromPt[0] === toPt[0] && fromPt[1] === toPt[1]) {
+      ctx.beginPath();
+      ctx.arc(toPt[0], toPt[1], brushSize / 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    setMaskVersion((v) => v + 1);
+  };
+
+  const mergeGrabCutMaskBlob = async (maskBlob: Blob) => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas) return;
+    const ctx = maskCanvas.getContext("2d");
+    if (!ctx) return;
+
+    const url = URL.createObjectURL(maskBlob);
+    try {
+      const loadedImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error("Failed to decode auto-selection mask."));
+        im.src = url;
+      });
+
+      const scratch = document.createElement("canvas");
+      scratch.width = maskCanvas.width;
+      scratch.height = maskCanvas.height;
+      const sCtx = scratch.getContext("2d");
+      if (!sCtx) return;
+
+      sCtx.drawImage(loadedImg, 0, 0, scratch.width, scratch.height);
+      const imgData = sCtx.getImageData(0, 0, scratch.width, scratch.height);
+      const px = imgData.data;
+
+      // Convert white pixels (255) into solid teal-blue mask pixels, black -> transparent
+      for (let i = 0; i < px.length; i += 4) {
+        if (px[i] > 127) {
+          px[i] = 14;
+          px[i + 1] = 165;
+          px[i + 2] = 233;
+          px[i + 3] = 255;
+        } else {
+          px[i + 3] = 0;
+        }
+      }
+      sCtx.putImageData(imgData, 0, 0);
+
+      pushUndoSnapshot();
+      ctx.save();
+      ctx.globalCompositeOperation = "source-over";
+      ctx.drawImage(scratch, 0, 0);
+      ctx.restore();
+
+      setMaskVersion((v) => v + 1);
+      syncMaskExport();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isAutoSelecting) return;
+
+    if (stageMode === "corners") {
+      const hit = findHitHandle(e.clientX, e.clientY);
+      if (hit === null) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setActiveHandle(hit);
+      return;
+    }
+
+    const pt = clientToNatural(e.clientX, e.clientY);
+    if (!pt) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    if (furnitureTool === "magic-box") {
+      setBoxDragStart(pt);
+      setBoxDragCurrent(pt);
+    } else {
+      pushUndoSnapshot();
+      setIsBrushing(true);
+      lastStrokePtRef.current = pt;
+      paintStrokeSegment(pt, pt, furnitureTool === "eraser");
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const pt = clientToNatural(e.clientX, e.clientY);
+    setHoverNaturalPt(pt);
+
+    if (stageMode === "corners") {
+      if (activeHandle !== null && corners && pt) {
+        const updated = corners.map((c, idx) =>
+          idx === activeHandle ? pt : c
+        ) as FloorCorners;
+        onCornersChange(updated);
+        return;
+      }
+      setHoverHandle(findHitHandle(e.clientX, e.clientY));
+      return;
+    }
+
+    if (furnitureTool === "magic-box" && boxDragStart && pt) {
+      setBoxDragCurrent(pt);
+      return;
+    }
+
+    if (isBrushing && pt && lastStrokePtRef.current) {
+      paintStrokeSegment(lastStrokePtRef.current, pt, furnitureTool === "eraser");
+      lastStrokePtRef.current = pt;
+    }
+  };
+
+  const handlePointerUp = async (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+
+    if (stageMode === "corners") {
+      if (activeHandle !== null) setActiveHandle(null);
+      return;
+    }
+
+    if (furnitureTool === "magic-box" && boxDragStart && boxDragCurrent) {
+      const x1 = Math.min(boxDragStart[0], boxDragCurrent[0]);
+      const y1 = Math.min(boxDragStart[1], boxDragCurrent[1]);
+      const x2 = Math.max(boxDragStart[0], boxDragCurrent[0]);
+      const y2 = Math.max(boxDragStart[1], boxDragCurrent[1]);
+      setBoxDragStart(null);
+      setBoxDragCurrent(null);
+
+      if (x2 - x1 >= 10 && y2 - y1 >= 10 && onAutoSelectFurniture) {
+        setIsAutoSelecting(true);
+        try {
+          const maskBlob = await onAutoSelectFurniture([x1, y1, x2, y2]);
+          await mergeGrabCutMaskBlob(maskBlob);
+        } catch {
+          // Error is surfaced by parent handler
+        } finally {
+          setIsAutoSelecting(false);
+        }
+      }
+      return;
+    }
+
+    if (isBrushing) {
+      setIsBrushing(false);
+      lastStrokePtRef.current = null;
+      syncMaskExport();
+    }
+  };
+
+  const handleUndo = () => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas || undoStackRef.current.length === 0) return;
+    const ctx = maskCanvas.getContext("2d");
+    if (!ctx) return;
+
+    const prev = undoStackRef.current[undoStackRef.current.length - 1];
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    setUndoCount(undoStackRef.current.length);
+    ctx.putImageData(prev, 0, 0);
+    setMaskVersion((v) => v + 1);
+    syncMaskExport();
+  };
+
+  const handleClearMask = () => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas) return;
+    const ctx = maskCanvas.getContext("2d");
+    if (!ctx) return;
+    pushUndoSnapshot();
+    ctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+    setMaskVersion((v) => v + 1);
+    syncMaskExport();
+  };
+
+  const handleResetCorners = () => {
+    if (!naturalSize) return;
+    onCornersChange(getDefaultFloorCorners(naturalSize.width, naturalSize.height));
+  };
+
+  const cursorClass =
+    stageMode === "corners"
+      ? activeHandle !== null
+        ? "cursor-grabbing"
+        : hoverHandle !== null
+          ? "cursor-grab"
+          : "cursor-crosshair"
+      : furnitureTool === "magic-box"
+        ? "cursor-crosshair"
+        : "cursor-none";
+
+  return (
+    <div className="flex flex-col gap-3">
+      {/* Step Switcher: 1. Floor Corners vs 2. Keep Furniture on Top */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-2">
+        <div className="inline-flex rounded-lg bg-slate-900 p-1">
+          <button
+            type="button"
+            onClick={() => setStageMode("corners")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+              stageMode === "corners"
+                ? "bg-cyan-500 text-slate-950 shadow-sm"
+                : "text-slate-400 hover:text-white"
+            }`}
+          >
+            <PencilRuler className="h-3.5 w-3.5" />
+            1. Floor Corners
+          </button>
+          <button
+            type="button"
+            onClick={() => setStageMode("furniture")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+              stageMode === "furniture"
+                ? "bg-emerald-500 text-slate-950 shadow-sm"
+                : "text-slate-400 hover:text-white"
+            }`}
+          >
+            <BoxSelect className="h-3.5 w-3.5" />
+            2. Keep Furniture on Top
+            {hasMask && (
+              <span className="ml-1 rounded-full bg-slate-950/30 px-1.5 py-0.5 text-[10px]">
+                Active
+              </span>
+            )}
+          </button>
+        </div>
+
+        {naturalSize && (
+          <span className="font-mono text-[11px] text-slate-500">
+            Source: {naturalSize.width} Ã— {naturalSize.height} px
+          </span>
+        )}
+      </div>
+
+      {/* Contextual Mode Controls & Guide */}
+      {stageMode === "corners" ? (
+        <div className="flex flex-col gap-2.5 rounded-xl border border-cyan-500/25 bg-cyan-500/5 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="flex items-start gap-2 text-xs text-cyan-100">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-cyan-400" />
+              <span>
+                Place the 4 corners at the room&apos;s wall edgesâ€”even behind sofas or
+                tables. Tiles will automatically go underneath!
+              </span>
+            </p>
+            {naturalSize && (
+              <button
+                type="button"
+                onClick={handleResetCorners}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-cyan-500/60 hover:text-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Reset Corners
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+            {HANDLE_META.map((meta, idx) => (
+              <span key={meta.label} className="inline-flex items-center gap-1.5">
+                <span
+                  className="inline-block h-2.5 w-2.5 rounded-full ring-1 ring-white/60"
+                  style={{ backgroundColor: meta.color }}
+                />
+                <span className="font-medium text-slate-300">{meta.label}</span>
+                {corners && (
+                  <span className="font-mono text-[11px] text-slate-500">
+                    ({corners[idx][0]}, {corners[idx][1]})
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setFurnitureTool("magic-box")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                furnitureTool === "magic-box"
+                  ? "bg-emerald-500 text-slate-950"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+              }`}
+            >
+              <BoxSelect className="h-3.5 w-3.5" />
+              Magic Box Select
+            </button>
+            <button
+              type="button"
+              onClick={() => setFurnitureTool("brush")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                furnitureTool === "brush"
+                  ? "bg-cyan-500 text-slate-950"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+              }`}
+            >
+              <Paintbrush className="h-3.5 w-3.5" />
+              Brush
+            </button>
+            <button
+              type="button"
+              onClick={() => setFurnitureTool("eraser")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                furnitureTool === "eraser"
+                  ? "bg-rose-500 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+              }`}
+            >
+              <Eraser className="h-3.5 w-3.5" />
+              Eraser
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            {furnitureTool !== "magic-box" && (
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-400">Size</span>
+                <input
+                  type="range"
+                  min={6}
+                  max={80}
+                  step={2}
+                  value={brushSize}
+                  onChange={(e) => setBrushSize(Number(e.target.value))}
+                  aria-label="Brush size"
+                  className="h-1.5 w-24 cursor-pointer rounded-lg bg-slate-800"
+                />
+                <span className="w-10 font-mono text-[11px] text-cyan-300">
+                  {brushSize}px
+                </span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={undoCount === 0}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              Undo
+            </button>
+            <button
+              type="button"
+              onClick={handleClearMask}
+              disabled={!hasMask}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-rose-300 transition hover:border-rose-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear
+            </button>
+          </div>
+
+          <p className="w-full text-[11px] text-emerald-200/80">
+            {furnitureTool === "magic-box"
+              ? "Drag a rectangle around any sofa, chair, or table to auto-detect its silhouette."
+              : furnitureTool === "brush"
+                ? "Paint over thin table legs or missed edges to keep them above the new tiles."
+                : "Erase accidental mask strokes so tiles show through."}
+          </p>
+        </div>
+      )}
+
+      {/* Interactive HTML5 Canvas Stage */}
+      <div
+        ref={containerRef}
+        className="relative flex min-h-[320px] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-slate-900/70 p-2"
+      >
+        {isAutoSelecting && (
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 rounded-xl bg-slate-950/70 backdrop-blur-xs">
+            <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
+            <p className="text-xs font-medium text-emerald-200">
+              Separating furniture silhouette with GrabCut...
+            </p>
+          </div>
+        )}
+
+        {imageUrl ? (
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onPointerLeave={() => setHoverNaturalPt(null)}
+            className={`touch-none select-none rounded-lg shadow-lg ${cursorClass}`}
+          />
+        ) : (
+          <div className="flex flex-col items-center gap-2 px-6 py-14 text-center">
+            <p className="text-sm font-medium text-slate-300">
+              Upload a room photo or load the sample room to outline the floor
+            </p>
+            <p className="text-xs text-slate-500">
+              Supports JPG, PNG, and WEBP (minimum 300 Ã— 300 px)
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default FloorCanvas;
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\frontend\src\utils\samplePresets.ts ===
+export interface TilePreset {
+  id: string;
+  name: string;
+  subtitle: string;
+  dataUrl: string;
+}
+
+function createCanvas(width: number, height: number): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+function generateCalacattaMarbleDataUrl(): string {
+  const size = 400;
+  const canvas = createCanvas(size, size);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return "";
+
+  const grad = ctx.createLinearGradient(0, 0, size, size);
+  grad.addColorStop(0, "#f8f6f2");
+  grad.addColorStop(0.5, "#f1ede4");
+  grad.addColorStop(1, "#f7f5f0");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Soft cloudy marble patches
+  for (let i = 0; i < 18; i++) {
+    const x = ((i * 97) % size);
+    const y = ((i * 131) % size);
+    const r = 60 + (i % 4) * 25;
+    const rad = ctx.createRadialGradient(x, y, 4, x, y, r);
+    rad.addColorStop(0, "rgba(210, 204, 192, 0.18)");
+    rad.addColorStop(1, "rgba(210, 204, 192, 0)");
+    ctx.fillStyle = rad;
+    ctx.fillRect(0, 0, size, size);
+  }
+
+  // Organic grey and warm gold veins
+  const veins = [
+    { start: [-20, 90], c1: [120, 60], c2: [240, 210], end: [420, 175], color: "rgba(130, 134, 140, 0.42)", width: 3.2 },
+    { start: [40, -10], c1: [140, 140], c2: [220, 240], end: [360, 410], color: "rgba(155, 148, 138, 0.34)", width: 2.2 },
+    { start: [-10, 290], c1: [140, 250], c2: [260, 340], end: [410, 300], color: "rgba(186, 152, 92, 0.32)", width: 1.8 },
+    { start: [180, 10], c1: [240, 90], c2: [290, 130], end: [410, 95], color: "rgba(140, 142, 148, 0.25)", width: 1.4 },
+  ];
+
+  for (const v of veins) {
+    ctx.beginPath();
+    ctx.moveTo(v.start[0], v.start[1]);
+    ctx.bezierCurveTo(v.c1[0], v.c1[1], v.c2[0], v.c2[1], v.end[0], v.end[1]);
+    ctx.strokeStyle = v.color;
+    ctx.lineWidth = v.width;
+    ctx.stroke();
+  }
+
+  return canvas.toDataURL("image/png");
+}
+
+function generateCharcoalSlateDataUrl(): string {
+  const size = 400;
+  const canvas = createCanvas(size, size);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return "";
+
+  const grad = ctx.createLinearGradient(0, 0, size, size);
+  grad.addColorStop(0, "#374151");
+  grad.addColorStop(0.5, "#2f3846");
+  grad.addColorStop(1, "#3b4454");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Mineral mottling & fine stone grain
+  for (let i = 0; i < 420; i++) {
+    const x = (i * 73 + (i % 13) * 19) % size;
+    const y = (i * 137 + (i % 17) * 23) % size;
+    const w = 4 + (i % 12);
+    const h = 2 + (i % 7);
+    ctx.fillStyle =
+      i % 3 === 0
+        ? "rgba(255, 255, 255, 0.04)"
+        : i % 2 === 0
+          ? "rgba(15, 23, 42, 0.14)"
+          : "rgba(148, 163, 184, 0.05)";
+    ctx.fillRect(x, y, w, h);
+  }
+
+  // Subtle cleft striations
+  for (let i = 0; i < 12; i++) {
+    const y = 24 + i * 32;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.quadraticCurveTo(size * 0.5, y + ((i % 2 === 0 ? 1 : -1) * 12), size, y + 4);
+    ctx.strokeStyle = "rgba(17, 24, 39, 0.22)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  return canvas.toDataURL("image/png");
+}
+
+function generateTerracottaDataUrl(): string {
+  const size = 400;
+  const canvas = createCanvas(size, size);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return "";
+
+  const grad = ctx.createRadialGradient(size * 0.45, size * 0.45, 30, size * 0.5, size * 0.5, size * 0.8);
+  grad.addColorStop(0, "#cf7653");
+  grad.addColorStop(0.65, "#bc6342");
+  grad.addColorStop(1, "#a65336");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Warm clay & mineral flecks
+  for (let i = 0; i < 360; i++) {
+    const x = (i * 89 + (i % 11) * 17) % size;
+    const y = (i * 113 + (i % 19) * 13) % size;
+    const radius = 1 + (i % 4);
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fillStyle =
+      i % 4 === 0
+        ? "rgba(253, 224, 195, 0.12)"
+        : "rgba(90, 38, 22, 0.14)";
+    ctx.fill();
+  }
+
+  return canvas.toDataURL("image/png");
+}
+
+export function buildTilePresets(): TilePreset[] {
+  return [
+    {
+      id: "calacatta-marble",
+      name: "Calacatta Gold",
+      subtitle: "Polished Vein Marble",
+      dataUrl: generateCalacattaMarbleDataUrl(),
+    },
+    {
+      id: "charcoal-slate",
+      name: "Basalt Slate",
+      subtitle: "Matte Charcoal Stone",
+      dataUrl: generateCharcoalSlateDataUrl(),
+    },
+    {
+      id: "terracotta-clay",
+      name: "Sienna Terracotta",
+      subtitle: "Warm Artisan Clay",
+      dataUrl: generateTerracottaDataUrl(),
+    },
+  ];
+}
+
+export async function dataUrlToFile(dataUrl: string, filename: string): Promise<File> {
+  const response = await fetch(dataUrl);
+  const blob = await response.blob();
+  return new File([blob], filename, { type: blob.type || "image/png" });
+}
+
+export async function generateSampleRoomFile(): Promise<{ file: File; dataUrl: string }> {
+  const w = 960;
+  const h = 640;
+  const canvas = createCanvas(w, h);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Could not initialize 2D context for sample room.");
+  }
+
+  // Back wall
+  const wallGrad = ctx.createLinearGradient(0, 0, 0, 355);
+  wallGrad.addColorStop(0, "#e2e8f0");
+  wallGrad.addColorStop(1, "#cbd5e1");
+  ctx.fillStyle = wallGrad;
+  ctx.fillRect(0, 0, w, 355);
+
+  // Left and right perspective walls
+  ctx.fillStyle = "#cfd8e3";
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(190, 60);
+  ctx.lineTo(190, 355);
+  ctx.lineTo(0, 560);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#d8e0ea";
+  ctx.beginPath();
+  ctx.moveTo(w, 0);
+  ctx.lineTo(770, 60);
+  ctx.lineTo(770, 355);
+  ctx.lineTo(w, 560);
+  ctx.closePath();
+  ctx.fill();
+
+  // Window with sunlight
+  ctx.fillStyle = "#f8fafc";
+  ctx.fillRect(350, 75, 260, 175);
+  ctx.fillStyle = "#bae6fd";
+  ctx.fillRect(362, 87, 112, 151);
+  ctx.fillRect(486, 87, 112, 151);
+
+  // Baseboards
+  ctx.fillStyle = "#f1f5f9";
+  ctx.fillRect(190, 340, 580, 16);
+
+  // Existing floor trapezoid
+  const floorGrad = ctx.createLinearGradient(0, 355, 0, h);
+  floorGrad.addColorStop(0, "#b8a99a");
+  floorGrad.addColorStop(1, "#948475");
+  ctx.fillStyle = floorGrad;
+  ctx.beginPath();
+  ctx.moveTo(190, 355);
+  ctx.lineTo(770, 355);
+  ctx.lineTo(w, 560);
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.lineTo(0, 560);
+  ctx.closePath();
+  ctx.fill();
+
+  // Sunlight patch on center-left floor
+  const sunGrad = ctx.createLinearGradient(320, 360, 560, 620);
+  sunGrad.addColorStop(0, "rgba(255, 251, 235, 0.42)");
+  sunGrad.addColorStop(1, "rgba(255, 251, 235, 0)");
+  ctx.fillStyle = sunGrad;
+  ctx.beginPath();
+  ctx.moveTo(350, 356);
+  ctx.lineTo(610, 356);
+  ctx.lineTo(720, 620);
+  ctx.lineTo(260, 620);
+  ctx.closePath();
+  ctx.fill();
+
+  // Soft ambient corner shadow on right floor
+  const shadowGrad = ctx.createRadialGradient(780, 520, 20, 780, 520, 260);
+  shadowGrad.addColorStop(0, "rgba(15, 23, 42, 0.34)");
+  shadowGrad.addColorStop(1, "rgba(15, 23, 42, 0)");
+  ctx.fillStyle = shadowGrad;
+  ctx.fillRect(0, 355, w, h - 355);
+
+  // Modern sofa resting along back-left wall for Magic Box & under-furniture testing
+  ctx.fillStyle = "rgba(15, 23, 42, 0.28)";
+  ctx.beginPath();
+  ctx.ellipse(475, 438, 175, 18, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Sofa legs
+  ctx.fillStyle = "#3f2e21";
+  ctx.fillRect(322, 412, 10, 22);
+  ctx.fillRect(618, 412, 10, 22);
+
+  // Sofa backrest & cushions
+  ctx.fillStyle = "#334155";
+  ctx.beginPath();
+  ctx.roundRect(310, 275, 330, 105, 14);
+  ctx.fill();
+
+  ctx.fillStyle = "#475569";
+  ctx.beginPath();
+  ctx.roundRect(318, 332, 314, 52, 10);
+  ctx.fill();
+
+  // Sofa seat cushions & armrests
+  ctx.fillStyle = "#64748b";
+  ctx.beginPath();
+  ctx.roundRect(334, 336, 138, 40, 8);
+  ctx.roundRect(478, 336, 138, 40, 8);
+  ctx.fill();
+
+  ctx.fillStyle = "#3b495e";
+  ctx.beginPath();
+  ctx.roundRect(302, 315, 34, 102, 10);
+  ctx.roundRect(614, 315, 34, 102, 10);
+  ctx.fill();
+
+  // Accent throw pillow
+  ctx.fillStyle = "#d97706";
+  ctx.beginPath();
+  ctx.roundRect(344, 308, 42, 42, 8);
+  ctx.fill();
+
+  // Wooden coffee table in foreground
+  ctx.fillStyle = "rgba(15, 23, 42, 0.25)";
+  ctx.beginPath();
+  ctx.ellipse(480, 548, 115, 14, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#5c3d28";
+  ctx.fillRect(392, 496, 10, 48);
+  ctx.fillRect(558, 496, 10, 48);
+  ctx.fillRect(412, 488, 8, 34);
+  ctx.fillRect(540, 488, 8, 34);
+
+  ctx.fillStyle = "#8c5e3c";
+  ctx.beginPath();
+  ctx.roundRect(374, 474, 212, 24, 6);
+  ctx.fill();
+
+  const dataUrl = canvas.toDataURL("image/png");
+  const file = await dataUrlToFile(dataUrl, "sample-room.png");
+  return { file, dataUrl };
+}
+
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\frontend\src\App.tsx ===
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ArrowLeftRight,
+  Columns2,
+  Download,
+  Grid2x2,
+  ImagePlus,
+  Layers,
+  Loader2,
+  Palette,
+  PencilRuler,
+  RotateCw,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+} from "lucide-react";
+import { CompareSlider } from "./components/CompareSlider";
+import {
+  BoundingBox,
+  FloorCanvas,
+  FloorCorners,
+  getDefaultFloorCorners,
+} from "./components/FloorCanvas";
+import {
+  TilePreset,
+  buildTilePresets,
+  dataUrlToFile,
+  generateSampleRoomFile,
+} from "./utils/samplePresets";
+
+type LayoutMode = "straight" | "brick" | "diagonal";
+type RotationAngle = 0 | 90 | 180 | 270;
+type FinishMode = "matte" | "satin" | "glossy";
+type ViewMode = "canvas" | "before-after" | "ab-compare" | "preview";
+type ActiveTileSlot = "A" | "B";
+
+interface TileSelection {
+  presetId: string | null;
+  file: File | null;
+  previewUrl: string;
+  label: string;
+}
+
+const API_BASE_URL = "http://localhost:8000";
+
+const LAYOUT_OPTIONS: { value: LayoutMode; label: string }[] = [
+  { value: "straight", label: "Straight" },
+  { value: "brick", label: "Brick (50%)" },
+  { value: "diagonal", label: "Diagonal (45Â°)" },
+];
+
+const ROTATION_OPTIONS: RotationAngle[] = [0, 90, 180, 270];
+
+const FINISH_OPTIONS: { value: FinishMode; label: string }[] = [
+  { value: "matte", label: "Matte" },
+  { value: "satin", label: "Satin" },
+  { value: "glossy", label: "Glossy" },
+];
+
+const GROUT_SWATCHES = ["#E5E7EB", "#9CA3AF", "#6B7280", "#374151", "#D6C7B2"];
+
+function makePresetSelection(preset: TilePreset): TileSelection {
+  return {
+    presetId: preset.id,
+    file: null,
+    previewUrl: preset.dataUrl,
+    label: preset.name,
+  };
+}
+
+export function App() {
+  const tilePresets = useMemo<TilePreset[]>(() => buildTilePresets(), []);
+
+  // Room & furniture cutout state
+  const [roomFile, setRoomFile] = useState<File | null>(null);
+  const [roomUrl, setRoomUrl] = useState<string>("");
+  const [corners, setCorners] = useState<FloorCorners | null>(null);
+  const [foregroundMaskFile, setForegroundMaskFile] = useState<File | null>(null);
+
+  // Tile A (primary) & Tile B (comparison) state
+  const [activeSlot, setActiveSlot] = useState<ActiveTileSlot>("A");
+  const [tileA, setTileA] = useState<TileSelection>(() =>
+    makePresetSelection(tilePresets[0])
+  );
+  const [tileB, setTileB] = useState<TileSelection>(() =>
+    makePresetSelection(tilePresets[1] ?? tilePresets[0])
+  );
+
+  // Tiling, grout, finish & lighting parameters
+  const [layout, setLayout] = useState<LayoutMode>("straight");
+  const [rotation, setRotation] = useState<RotationAngle>(0);
+  const [tileScale, setTileScale] = useState<number>(0.75);
+  const [groutColor, setGroutColor] = useState<string>("#D1D5DB");
+  const [groutThickness, setGroutThickness] = useState<number>(4);
+  const [finish, setFinish] = useState<FinishMode>("matte");
+  const [shadowIntensity, setShadowIntensity] = useState<number>(0.65);
+
+  // Render output & UI state
+  const [viewMode, setViewMode] = useState<ViewMode>("canvas");
+  const [renderedUrlA, setRenderedUrlA] = useState<string>("");
+  const [renderedUrlB, setRenderedUrlB] = useState<string>("");
+  const [isRendering, setIsRendering] = useState<boolean>(false);
+  const [renderingLabel, setRenderingLabel] = useState<string>(
+    "Warping tile perspective & blending floor shadows..."
+  );
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Revoke object URLs cleanly on change/unmount
+  useEffect(() => {
+    return () => {
+      if (roomUrl.startsWith("blob:")) URL.revokeObjectURL(roomUrl);
+    };
+  }, [roomUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (tileA.previewUrl.startsWith("blob:")) URL.revokeObjectURL(tileA.previewUrl);
+    };
+  }, [tileA.previewUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (tileB.previewUrl.startsWith("blob:")) URL.revokeObjectURL(tileB.previewUrl);
+    };
+  }, [tileB.previewUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (renderedUrlA.startsWith("blob:")) URL.revokeObjectURL(renderedUrlA);
+    };
+  }, [renderedUrlA]);
+
+  useEffect(() => {
+    return () => {
+      if (renderedUrlB.startsWith("blob:")) URL.revokeObjectURL(renderedUrlB);
+    };
+  }, [renderedUrlB]);
+
+  const activeTile = activeSlot === "A" ? tileA : tileB;
+  const setActiveTile = activeSlot === "A" ? setTileA : setTileB;
+
+  const handleRoomUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg(null);
+    setRoomFile(file);
+    setCorners(null);
+    setForegroundMaskFile(null);
+    setRenderedUrlA("");
+    setRenderedUrlB("");
+    setViewMode("canvas");
+    setRoomUrl(URL.createObjectURL(file));
+  };
+
+  const handleLoadSampleRoom = async () => {
+    try {
+      setErrorMsg(null);
+      const { file, dataUrl } = await generateSampleRoomFile();
+      setRoomFile(file);
+      setCorners(null);
+      setForegroundMaskFile(null);
+      setRenderedUrlA("");
+      setRenderedUrlB("");
+      setViewMode("canvas");
+      setRoomUrl(dataUrl);
+    } catch {
+      setErrorMsg("Failed to generate sample room image.");
+    }
+  };
+
+  const handleTileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg(null);
+    setActiveTile({
+      presetId: null,
+      file,
+      previewUrl: URL.createObjectURL(file),
+      label: file.name,
+    });
+  };
+
+  const handleSelectPreset = (preset: TilePreset) => {
+    setErrorMsg(null);
+    setActiveTile(makePresetSelection(preset));
+  };
+
+  const handleNaturalSizeChange = useCallback(
+    (size: { width: number; height: number }) => {
+      setCorners((prev) => prev ?? getDefaultFloorCorners(size.width, size.height));
+    },
+    []
+  );
+
+  const resolveTileFile = async (selection: TileSelection): Promise<File> => {
+    if (selection.file) return selection.file;
+    const preset = tilePresets.find((p) => p.id === selection.presetId);
+    if (!preset) {
+      throw new Error("Please select or upload a tile texture.");
+    }
+    return dataUrlToFile(preset.dataUrl, `${preset.id}.png`);
+  };
+
+  const handleAutoSelectFurniture = useCallback(
+    async (bbox: BoundingBox): Promise<Blob> => {
+      if (!roomFile) {
+        const msg = "Upload a room image before using Magic Box Select.";
+        setErrorMsg(msg);
+        throw new Error(msg);
+      }
+
+      setErrorMsg(null);
+      const formData = new FormData();
+      formData.append("room_image", roomFile);
+      formData.append("bbox", JSON.stringify(bbox));
+
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/v1/auto-select-furniture`, {
+          method: "POST",
+          body: formData,
+        });
+        if (!response.ok) {
+          let message = `Auto-selection failed (HTTP ${response.status}).`;
+          try {
+            const payload = (await response.json()) as { detail?: string };
+            if (payload.detail) message = payload.detail;
+          } catch {
+            // Keep status-based fallback message
+          }
+          throw new Error(message);
+        }
+        return await response.blob();
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Unable to reach furniture segmentation service.";
+        setErrorMsg(message);
+        throw err;
+      }
+    },
+    [roomFile]
+  );
+
+  const renderSingleFloor = async (
+    targetRoomFile: File,
+    targetTileFile: File,
+    targetCorners: FloorCorners
+  ): Promise<string> => {
+    const formData = new FormData();
+    formData.append("room_image", targetRoomFile);
+    formData.append("tile_image", targetTileFile);
+    formData.append("corners", JSON.stringify(targetCorners));
+    formData.append("layout", layout);
+    formData.append("rotation", String(rotation));
+    formData.append("grout_color", groutColor);
+    formData.append("grout_thickness", String(groutThickness));
+    formData.append("tile_scale", String(tileScale));
+    formData.append("shadow_intensity", String(shadowIntensity));
+    formData.append("finish", finish);
+    if (foregroundMaskFile) {
+      formData.append("foreground_mask", foregroundMaskFile);
+    }
+
+    const response = await fetch(`${API_BASE_URL}/api/v1/render-floor`, {
+      method: "POST",
+      body: formData,
+    });
+
+    if (!response.ok) {
+      let message = `Rendering failed (HTTP ${response.status}).`;
+      try {
+        const payload = (await response.json()) as { detail?: string };
+        if (payload.detail) message = payload.detail;
+      } catch {
+        // Keep status-based fallback message
+      }
+      throw new Error(message);
+    }
+
+    const blob = await response.blob();
+    return URL.createObjectURL(blob);
+  };
+
+  const handleRenderFloor = async () => {
+    if (!roomFile) {
+      setErrorMsg("Please upload a room photo or load the sample room first.");
+      return;
+    }
+    if (!corners) {
+      setErrorMsg("Please outline the 4 floor corners on the room canvas.");
+      return;
+    }
+
+    setIsRendering(true);
+    setRenderingLabel("Warping tile perspective & blending floor shadows...");
+    setErrorMsg(null);
+
+    try {
+      const fileA = await resolveTileFile(tileA);
+      const urlA = await renderSingleFloor(roomFile, fileA, corners);
+      setRenderedUrlA(urlA);
+      setViewMode("before-after");
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Unable to reach rendering server at http://localhost:8000.";
+      setErrorMsg(message);
+    } finally {
+      setIsRendering(false);
+    }
+  };
+
+  const handleCompareAB = async () => {
+    if (!roomFile) {
+      setErrorMsg("Please upload a room photo or load the sample room first.");
+      return;
+    }
+    if (!corners) {
+      setErrorMsg("Please outline the 4 floor corners on the room canvas.");
+      return;
+    }
+
+    setIsRendering(true);
+    setRenderingLabel("Rendering Tile A & Tile B in parallel for side-by-side comparison...");
+    setErrorMsg(null);
+
+    try {
+      const [fileA, fileB] = await Promise.all([
+        resolveTileFile(tileA),
+        resolveTileFile(tileB),
+      ]);
+
+      const [urlA, urlB] = await Promise.all([
+        renderSingleFloor(roomFile, fileA, corners),
+        renderSingleFloor(roomFile, fileB, corners),
+      ]);
+
+      setRenderedUrlA(urlA);
+      setRenderedUrlB(urlB);
+      setViewMode("ab-compare");
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Unable to reach rendering server at http://localhost:8000.";
+      setErrorMsg(message);
+    } finally {
+      setIsRendering(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      {/* Header */}
+      <header className="border-b border-slate-800/80 bg-slate-900/60 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-400 ring-1 ring-cyan-500/30">
+              <Grid2x2 className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold tracking-tight text-white sm:text-lg">
+                TileVision AI
+              </h1>
+              <p className="text-xs text-slate-400">
+                Deterministic Perspective Floor &amp; Tile Visualizer
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {renderedUrlA && (
+              <a
+                href={viewMode === "ab-compare" && renderedUrlB ? renderedUrlB : renderedUrlA}
+                download={
+                  viewMode === "ab-compare" && renderedUrlB
+                    ? "tilevision-tile-b-design.jpg"
+                    : "tilevision-floor-design.jpg"
+                }
+                className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/25"
+              >
+                <Download className="h-4 w-4" />
+                Download Design
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={handleCompareAB}
+              disabled={isRendering || !roomFile}
+              className="inline-flex items-center gap-2 rounded-lg border border-violet-500/50 bg-violet-500/15 px-3.5 py-2 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <ArrowLeftRight className="h-4 w-4" />
+              Compare A vs B
+            </button>
+            <button
+              type="button"
+              onClick={handleRenderFloor}
+              disabled={isRendering || !roomFile}
+              className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isRendering ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Rendering...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" />
+                  Render Floor
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Workspace */}
+      <main className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
+        {/* Left Sidebar: Uploads, Presets & Controls */}
+        <aside className="flex flex-col gap-5 lg:col-span-4">
+          {/* 1. Room Photo Upload */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+                <ImagePlus className="h-4 w-4 text-cyan-400" />
+                1. Room Photo
+              </h2>
+              <button
+                type="button"
+                onClick={handleLoadSampleRoom}
+                className="text-xs font-medium text-cyan-400 transition hover:text-cyan-300"
+              >
+                Load Sample Room
+              </button>
+            </div>
+
+            <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 bg-slate-950/50 px-4 py-4 text-center transition hover:border-cyan-500/60 hover:bg-slate-900">
+              <Upload className="h-5 w-5 text-slate-400" />
+              <span className="text-xs font-medium text-slate-200">
+                {roomFile ? roomFile.name : "Choose room image (JPG, PNG, WEBP)"}
+              </span>
+              <span className="text-[11px] text-slate-500">
+                Min 300 Ã— 300 px Â· Max 15 MB
+              </span>
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleRoomUpload}
+                className="hidden"
+              />
+            </label>
+          </section>
+
+          {/* 2. Tile A & Tile B Texture Selector */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Layers className="h-4 w-4 text-cyan-400" />
+                2. Tile Textures (A &amp; B)
+              </h2>
+              <label className="cursor-pointer text-xs font-medium text-cyan-400 transition hover:text-cyan-300">
+                Upload Tile {activeSlot}
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleTileUpload}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {/* Tile A / Tile B slot switcher */}
+            <div className="mb-3 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveSlot("A")}
+                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
+                  activeSlot === "A"
+                    ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/40"
+                    : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
+                }`}
+              >
+                <img
+                  src={tileA.previewUrl}
+                  alt={tileA.label}
+                  className="h-9 w-9 shrink-0 rounded-lg border border-slate-700 object-cover"
+                />
+                <div className="min-w-0">
+                  <span className="block text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                    Tile A (Primary)
+                  </span>
+                  <span className="block truncate text-xs font-medium text-slate-200">
+                    {tileA.label}
+                  </span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveSlot("B")}
+                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
+                  activeSlot === "B"
+                    ? "border-violet-400 bg-violet-500/10 ring-1 ring-violet-400/40"
+                    : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
+                }`}
+              >
+                <img
+                  src={tileB.previewUrl}
+                  alt={tileB.label}
+                  className="h-9 w-9 shrink-0 rounded-lg border border-slate-700 object-cover"
+                />
+                <div className="min-w-0">
+                  <span className="block text-[10px] font-semibold uppercase tracking-wider text-violet-300">
+                    Tile B (Compare)
+                  </span>
+                  <span className="block truncate text-xs font-medium text-slate-200">
+                    {tileB.label}
+                  </span>
+                </div>
+              </button>
+            </div>
+
+            {/* Sample tile presets for the active slot */}
+            <p className="mb-2 text-[11px] text-slate-400">
+              Select preset or upload custom image for{" "}
+              <span className="font-semibold text-slate-200">Tile {activeSlot}</span>:
+            </p>
+            <div className="grid grid-cols-3 gap-2.5">
+              {tilePresets.map((preset) => {
+                const isSelected = activeTile.presetId === preset.id;
+                const activeBorder =
+                  activeSlot === "A"
+                    ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/40"
+                    : "border-violet-400 bg-violet-500/10 ring-1 ring-violet-400/40";
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleSelectPreset(preset)}
+                    className={`group flex flex-col overflow-hidden rounded-xl border text-left transition ${
+                      isSelected
+                        ? activeBorder
+                        : "border-slate-800 bg-slate-950/60 hover:border-slate-600"
+                    }`}
+                  >
+                    <img
+                      src={preset.dataUrl}
+                      alt={preset.name}
+                      className="h-14 w-full object-cover"
+                    />
+                    <div className="p-2">
+                      <p className="truncate text-[11px] font-semibold text-slate-200">
+                        {preset.name}
+                      </p>
+                      <p className="truncate text-[10px] text-slate-500">
+                        {preset.subtitle}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 3. Layout, Rotation, Scale & Grout Controls */}
+          <section className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <SlidersHorizontal className="h-4 w-4 text-cyan-400" />
+              3. Pattern &amp; Grout Controls
+            </h2>
+
+            {/* Layout */}
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                Layout Pattern
+              </label>
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-950/70 p-1">
+                {LAYOUT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setLayout(opt.value)}
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                      layout === opt.value
+                        ? "bg-cyan-500 text-slate-950 shadow-sm"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Rotation */}
+            <div>
+              <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                <RotateCw className="h-3.5 w-3.5 text-slate-400" />
+                Tile Rotation
+              </label>
+              <div className="grid grid-cols-4 gap-1.5 rounded-xl bg-slate-950/70 p-1">
+                {ROTATION_OPTIONS.map((deg) => (
+                  <button
+                    key={deg}
+                    type="button"
+                    onClick={() => setRotation(deg)}
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                      rotation === deg
+                        ? "bg-cyan-500 text-slate-950 shadow-sm"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {deg}Â°
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Tile Scale */}
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label htmlFor="tile-scale" className="font-medium text-slate-300">
+                  Tile Scale
+                </label>
+                <span className="font-mono text-cyan-300">{tileScale.toFixed(2)}Ã—</span>
+              </div>
+              <input
+                id="tile-scale"
+                type="range"
+                min={0.2}
+                max={3.0}
+                step={0.05}
+                value={tileScale}
+                onChange={(e) => setTileScale(Number(e.target.value))}
+                className="h-1.5 w-full cursor-pointer rounded-lg bg-slate-800"
+              />
+              <div className="mt-1 flex justify-between text-[10px] text-slate-500">
+                <span>0.2Ã— (Dense)</span>
+                <span>3.0Ã— (Large)</span>
+              </div>
+            </div>
+
+            {/* Grout Color */}
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label
+                  htmlFor="grout-color"
+                  className="flex items-center gap-1.5 font-medium text-slate-300"
+                >
+                  <Palette className="h-3.5 w-3.5 text-slate-400" />
+                  Grout Color
+                </label>
+                <span className="font-mono text-slate-400">
+                  {groutColor.toUpperCase()}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  id="grout-color"
+                  type="color"
+                  value={groutColor}
+                  onChange={(e) => setGroutColor(e.target.value)}
+                  className="h-8 w-11 cursor-pointer rounded-md border border-slate-700 bg-slate-950 p-0.5"
+                />
+                <div className="flex flex-1 items-center justify-end gap-1.5">
+                  {GROUT_SWATCHES.map((swatch) => (
+                    <button
+                      key={swatch}
+                      type="button"
+                      onClick={() => setGroutColor(swatch)}
+                      aria-label={`Select grout color ${swatch}`}
+                      className={`h-6 w-6 rounded-full border transition ${
+                        groutColor.toUpperCase() === swatch
+                          ? "scale-110 border-cyan-400 ring-2 ring-cyan-400/40"
+                          : "border-slate-700 hover:scale-105"
+                      }`}
+                      style={{ backgroundColor: swatch }}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Grout Thickness */}
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label htmlFor="grout-thickness" className="font-medium text-slate-300">
+                  Grout Thickness
+                </label>
+                <span className="font-mono text-cyan-300">{groutThickness} px</span>
+              </div>
+              <input
+                id="grout-thickness"
+                type="range"
+                min={0}
+                max={15}
+                step={1}
+                value={groutThickness}
+                onChange={(e) => setGroutThickness(Number(e.target.value))}
+                className="h-1.5 w-full cursor-pointer rounded-lg bg-slate-800"
+              />
+              <div className="mt-1 flex justify-between text-[10px] text-slate-500">
+                <span>0 px (Seamless)</span>
+                <span>15 px (Wide)</span>
+              </div>
+            </div>
+
+            {/* Surface Finish */}
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                Surface Finish
+              </label>
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-950/70 p-1">
+                {FINISH_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setFinish(opt.value)}
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                      finish === opt.value
+                        ? "bg-cyan-500 text-slate-950 shadow-sm"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Shadow Realism */}
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label htmlFor="shadow-realism" className="font-medium text-slate-300">
+                  Shadow Realism
+                </label>
+                <span className="font-mono text-cyan-300">
+                  {Math.round(shadowIntensity * 100)}%
+                </span>
+              </div>
+              <input
+                id="shadow-realism"
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={shadowIntensity}
+                onChange={(e) => setShadowIntensity(Number(e.target.value))}
+                className="h-1.5 w-full cursor-pointer rounded-lg bg-slate-800"
+              />
+              <div className="mt-1 flex justify-between text-[10px] text-slate-500">
+                <span>0% (Flat)</span>
+                <span>100% (Deep Contact Shadows)</span>
+              </div>
+            </div>
+          </section>
+        </aside>
+
+        {/* Right Workspace: Edit Corners, Before/After Wipe & Tile A vs B Comparison */}
+        <section className="flex flex-col gap-4 lg:col-span-8">
+          {/* Quick View Mode Tabs */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-3">
+            <div className="inline-flex flex-wrap rounded-xl bg-slate-950/80 p-1">
+              <button
+                type="button"
+                onClick={() => setViewMode("canvas")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  viewMode === "canvas"
+                    ? "bg-slate-800 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <PencilRuler className="h-3.5 w-3.5 text-cyan-400" />
+                Edit Corners
+              </button>
+
+              <button
+                type="button"
+                disabled={!renderedUrlA || !roomUrl}
+                onClick={() => setViewMode("before-after")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  viewMode === "before-after"
+                    ? "bg-slate-800 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Columns2 className="h-3.5 w-3.5 text-cyan-400" />
+                Before / After
+              </button>
+
+              <button
+                type="button"
+                disabled={!renderedUrlA || !renderedUrlB}
+                onClick={() => setViewMode("ab-compare")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  viewMode === "ab-compare"
+                    ? "bg-slate-800 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5 text-violet-400" />
+                Tile A vs B
+              </button>
+
+              <button
+                type="button"
+                disabled={!renderedUrlA}
+                onClick={() => setViewMode("preview")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  viewMode === "preview"
+                    ? "bg-slate-800 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+                Final Result
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-400">
+              {viewMode === "canvas"
+                ? foregroundMaskFile
+                  ? "Floor corners & furniture cutout ready for rendering"
+                  : "Outline wall corners & lift furniture on top"
+                : viewMode === "before-after"
+                  ? "Drag slider between Original room and New Floor"
+                  : viewMode === "ab-compare"
+                    ? "Drag slider between Tile A (left) and Tile B (right)"
+                    : "Full perspective-warped result with shadow blending"}
+            </p>
+          </div>
+
+          {/* Error Alert */}
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs font-medium text-rose-200"
+            >
+              {errorMsg}
+            </div>
+          )}
+
+          {/* Main Stage */}
+          <div className="relative rounded-2xl border border-slate-800 bg-slate-900/50 p-4">
+            {isRendering && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-2xl bg-slate-950/75 backdrop-blur-sm">
+                <Loader2 className="h-9 w-9 animate-spin text-cyan-400" />
+                <p className="text-sm font-medium text-white">{renderingLabel}</p>
+              </div>
+            )}
+
+            <div className={viewMode === "canvas" ? "block" : "hidden"}>
+              <FloorCanvas
+                imageUrl={roomUrl}
+                corners={corners}
+                onCornersChange={setCorners}
+                onNaturalSizeChange={handleNaturalSizeChange}
+                onMaskFileChange={setForegroundMaskFile}
+                onAutoSelectFurniture={handleAutoSelectFurniture}
+              />
+            </div>
+
+            {viewMode === "before-after" && renderedUrlA && roomUrl && (
+              <div className="flex flex-col gap-3">
+                <CompareSlider
+                  leftUrl={roomUrl}
+                  rightUrl={renderedUrlA}
+                  leftLabel="Original"
+                  rightLabel="New Floor"
+                  rightSubLabel={tileA.label}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("canvas")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-white"
+                  >
+                    <PencilRuler className="h-3.5 w-3.5" />
+                    Edit Corners
+                  </button>
+                  <a
+                    href={renderedUrlA}
+                    download="tilevision-floor-design.jpg"
+                    className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400"
+                  >
+                    <Download className="h-4 w-4" />
+                    Download Design
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {viewMode === "ab-compare" && renderedUrlA && renderedUrlB && (
+              <div className="flex flex-col gap-3">
+                <CompareSlider
+                  leftUrl={renderedUrlA}
+                  rightUrl={renderedUrlB}
+                  leftLabel="Tile A"
+                  leftSubLabel={tileA.label}
+                  rightLabel="Tile B"
+                  rightSubLabel={tileB.label}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("canvas")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-white"
+                  >
+                    <PencilRuler className="h-3.5 w-3.5" />
+                    Edit Corners
+                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={renderedUrlA}
+                      download="tilevision-tile-a-design.jpg"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download Tile A
+                    </a>
+                    <a
+                      href={renderedUrlB}
+                      download="tilevision-tile-b-design.jpg"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/25"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download Tile B
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {viewMode === "preview" && renderedUrlA && (
+              <div className="flex flex-col gap-3">
+                <div className="flex max-h-[560px] items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-slate-950/60">
+                  <img
+                    src={renderedUrlA}
+                    alt="Rendered tiled floor preview"
+                    className="max-h-[560px] w-full object-contain"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("canvas")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-white"
+                  >
+                    <PencilRuler className="h-3.5 w-3.5" />
+                    Edit Corners
+                  </button>
+                  <a
+                    href={renderedUrlA}
+                    download="tilevision-floor-design.jpg"
+                    className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400"
+                  >
+                    <Download className="h-4 w-4" />
+                    Download Design
+                  </a>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+export default App;
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\frontend\src\main.tsx ===
+import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App";
+import "./index.css";
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\frontend\package.json ===
+{
+  "name": "tilevision-ai-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "lucide-react": "^1.89.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.6.3",
+    "vite": "^6.0.0"
+  }
+}
+
+
+=== FILE: C:\Users\model\OneDrive\Desktop\tilevision-ai\frontend\vite.config.ts ===
+import { defineConfig } from "vite";
+import tailwindcss from "@tailwindcss/vite";
+
+export default defineConfig({
+  plugins: [tailwindcss()],
+  server: {
+    port: 5173,
+  },
+});
+
+
+

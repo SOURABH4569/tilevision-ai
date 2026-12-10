@@ -161,3 +161,12 @@ class AutoSelectFurnitureParams(BaseModel):
         if abs(x2 - x1) < 10.0 or abs(y2 - y1) < 10.0:
             raise ValueError("bbox width and height must each be at least 10 pixels.")
         return parsed
+
+class AutoAnalyzeRoomResponse(BaseModel):
+    """Response payload for POST /api/v1/auto-analyze-room."""
+
+    auto_corners: list[list[float]]
+    floor_mask_b64: str
+    furniture_mask_b64: str
+    width: int
+    height: int

@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Upload,
+  Wand2,
 } from "lucide-react";
 import { CompareSlider } from "./components/CompareSlider";
 import {
@@ -39,6 +40,14 @@ interface TileSelection {
   file: File | null;
   previewUrl: string;
   label: string;
+}
+
+interface AutoAnalyzeResponse {
+  auto_corners: FloorCorners;
+  floor_mask_b64: string;
+  furniture_mask_b64: string;
+  width: number;
+  height: number;
 }
 
 const API_BASE_URL = "http://localhost:8000";
@@ -68,14 +77,21 @@ function makePresetSelection(preset: TilePreset): TileSelection {
   };
 }
 
+async function base64PngToFile(b64: string, filename: string): Promise<File> {
+  const res = await fetch(`data:image/png;base64,${b64}`);
+  const blob = await res.blob();
+  return new File([blob], filename, { type: "image/png" });
+}
+
 export function App() {
   const tilePresets = useMemo<TilePreset[]>(() => buildTilePresets(), []);
 
-  // Room & furniture cutout state
+  // Room & AI/Manual furniture cutout state
   const [roomFile, setRoomFile] = useState<File | null>(null);
   const [roomUrl, setRoomUrl] = useState<string>("");
   const [corners, setCorners] = useState<FloorCorners | null>(null);
   const [foregroundMaskFile, setForegroundMaskFile] = useState<File | null>(null);
+  const [aiMaskB64, setAiMaskB64] = useState<string | null>(null);
 
   // Tile A (primary) & Tile B (comparison) state
   const [activeSlot, setActiveSlot] = useState<ActiveTileSlot>("A");
@@ -92,7 +108,7 @@ export function App() {
   const [tileScale, setTileScale] = useState<number>(0.75);
   const [groutColor, setGroutColor] = useState<string>("#D1D5DB");
   const [groutThickness, setGroutThickness] = useState<number>(4);
-  const [finish, setFinish] = useState<FinishMode>("matte");
+  const [finish, setFinish] = useState<FinishMode>("satin");
   const [shadowIntensity, setShadowIntensity] = useState<number>(0.65);
 
   // Render output & UI state
@@ -101,11 +117,10 @@ export function App() {
   const [renderedUrlB, setRenderedUrlB] = useState<string>("");
   const [isRendering, setIsRendering] = useState<boolean>(false);
   const [renderingLabel, setRenderingLabel] = useState<string>(
-    "Warping tile perspective & blending floor shadows..."
+    "AI detecting floor, perspective & furniture..."
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Revoke object URLs cleanly on change/unmount
   useEffect(() => {
     return () => {
       if (roomUrl.startsWith("blob:")) URL.revokeObjectURL(roomUrl);
@@ -139,6 +154,123 @@ export function App() {
   const activeTile = activeSlot === "A" ? tileA : tileB;
   const setActiveTile = activeSlot === "A" ? setTileA : setTileB;
 
+  const resolveTileFile = useCallback(
+    async (selection: TileSelection): Promise<File> => {
+      if (selection.file) return selection.file;
+      const preset = tilePresets.find((p) => p.id === selection.presetId);
+      if (!preset) {
+        throw new Error("Please select or upload a tile texture.");
+      }
+      return dataUrlToFile(preset.dataUrl, `${preset.id}.png`);
+    },
+    [tilePresets]
+  );
+
+  const renderSingleFloor = useCallback(
+    async (
+      targetRoomFile: File,
+      targetTileFile: File,
+      targetCorners: FloorCorners,
+      targetMaskFile: File | null
+    ): Promise<string> => {
+      const formData = new FormData();
+      formData.append("room_image", targetRoomFile);
+      formData.append("tile_image", targetTileFile);
+      formData.append("corners", JSON.stringify(targetCorners));
+      formData.append("layout", layout);
+      formData.append("rotation", String(rotation));
+      formData.append("grout_color", groutColor);
+      formData.append("grout_thickness", String(groutThickness));
+      formData.append("tile_scale", String(tileScale));
+      formData.append("shadow_intensity", String(shadowIntensity));
+      formData.append("finish", finish);
+      if (targetMaskFile) {
+        formData.append("foreground_mask", targetMaskFile);
+      }
+
+      const response = await fetch(`${API_BASE_URL}/api/v1/render-floor`, {
+        method: "POST",
+        body: formData,
+      });
+
+      if (!response.ok) {
+        let message = `Rendering failed (HTTP ${response.status}).`;
+        try {
+          const payload = (await response.json()) as { detail?: string };
+          if (payload.detail) message = payload.detail;
+        } catch {
+          // Keep status-based fallback message
+        }
+        throw new Error(message);
+      }
+
+      const blob = await response.blob();
+      return URL.createObjectURL(blob);
+    },
+    [finish, groutColor, groutThickness, layout, rotation, shadowIntensity, tileScale]
+  );
+
+  // 1-Click Auto-Analyze & Auto-Render pipeline
+  const runOneClickAutoPipeline = useCallback(
+    async (targetFile: File) => {
+      setIsRendering(true);
+      setRenderingLabel("Step 1/2: AI detecting floor, 3D perspective & furniture...");
+      setErrorMsg(null);
+
+      try {
+        const analyzeForm = new FormData();
+        analyzeForm.append("room_image", targetFile);
+
+        const analyzeRes = await fetch(`${API_BASE_URL}/api/v1/auto-analyze-room`, {
+          method: "POST",
+          body: analyzeForm,
+        });
+
+        if (!analyzeRes.ok) {
+          let message = `AI scene detection failed (HTTP ${analyzeRes.status}).`;
+          try {
+            const payload = (await analyzeRes.json()) as { detail?: string };
+            if (payload.detail) message = payload.detail;
+          } catch {
+            // fallback
+          }
+          throw new Error(message);
+        }
+
+        const analysis = (await analyzeRes.json()) as AutoAnalyzeResponse;
+        setCorners(analysis.auto_corners);
+        setAiMaskB64(analysis.furniture_mask_b64);
+
+        const maskFile = await base64PngToFile(
+          analysis.furniture_mask_b64,
+          "ai_furniture_mask.png"
+        );
+        setForegroundMaskFile(maskFile);
+
+        setRenderingLabel("Step 2/2: Rendering realistic floor under furniture...");
+        const fileA = await resolveTileFile(tileA);
+        const urlA = await renderSingleFloor(
+          targetFile,
+          fileA,
+          analysis.auto_corners,
+          maskFile
+        );
+        setRenderedUrlA(urlA);
+        setViewMode("before-after");
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "AI auto-detection failed. You can still adjust corners manually.";
+        setErrorMsg(message);
+        setViewMode("canvas");
+      } finally {
+        setIsRendering(false);
+      }
+    },
+    [renderSingleFloor, resolveTileFile, tileA]
+  );
+
   const handleRoomUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -146,10 +278,11 @@ export function App() {
     setRoomFile(file);
     setCorners(null);
     setForegroundMaskFile(null);
+    setAiMaskB64(null);
     setRenderedUrlA("");
     setRenderedUrlB("");
-    setViewMode("canvas");
     setRoomUrl(URL.createObjectURL(file));
+    void runOneClickAutoPipeline(file);
   };
 
   const handleLoadSampleRoom = async () => {
@@ -159,10 +292,11 @@ export function App() {
       setRoomFile(file);
       setCorners(null);
       setForegroundMaskFile(null);
+      setAiMaskB64(null);
       setRenderedUrlA("");
       setRenderedUrlB("");
-      setViewMode("canvas");
       setRoomUrl(dataUrl);
+      void runOneClickAutoPipeline(file);
     } catch {
       setErrorMsg("Failed to generate sample room image.");
     }
@@ -192,15 +326,6 @@ export function App() {
     []
   );
 
-  const resolveTileFile = async (selection: TileSelection): Promise<File> => {
-    if (selection.file) return selection.file;
-    const preset = tilePresets.find((p) => p.id === selection.presetId);
-    if (!preset) {
-      throw new Error("Please select or upload a tile texture.");
-    }
-    return dataUrlToFile(preset.dataUrl, `${preset.id}.png`);
-  };
-
   const handleAutoSelectFurniture = useCallback(
     async (bbox: BoundingBox): Promise<Blob> => {
       if (!roomFile) {
@@ -225,7 +350,7 @@ export function App() {
             const payload = (await response.json()) as { detail?: string };
             if (payload.detail) message = payload.detail;
           } catch {
-            // Keep status-based fallback message
+            // fallback
           }
           throw new Error(message);
         }
@@ -241,46 +366,6 @@ export function App() {
     },
     [roomFile]
   );
-
-  const renderSingleFloor = async (
-    targetRoomFile: File,
-    targetTileFile: File,
-    targetCorners: FloorCorners
-  ): Promise<string> => {
-    const formData = new FormData();
-    formData.append("room_image", targetRoomFile);
-    formData.append("tile_image", targetTileFile);
-    formData.append("corners", JSON.stringify(targetCorners));
-    formData.append("layout", layout);
-    formData.append("rotation", String(rotation));
-    formData.append("grout_color", groutColor);
-    formData.append("grout_thickness", String(groutThickness));
-    formData.append("tile_scale", String(tileScale));
-    formData.append("shadow_intensity", String(shadowIntensity));
-    formData.append("finish", finish);
-    if (foregroundMaskFile) {
-      formData.append("foreground_mask", foregroundMaskFile);
-    }
-
-    const response = await fetch(`${API_BASE_URL}/api/v1/render-floor`, {
-      method: "POST",
-      body: formData,
-    });
-
-    if (!response.ok) {
-      let message = `Rendering failed (HTTP ${response.status}).`;
-      try {
-        const payload = (await response.json()) as { detail?: string };
-        if (payload.detail) message = payload.detail;
-      } catch {
-        // Keep status-based fallback message
-      }
-      throw new Error(message);
-    }
-
-    const blob = await response.blob();
-    return URL.createObjectURL(blob);
-  };
 
   const handleRenderFloor = async () => {
     if (!roomFile) {
@@ -298,7 +383,7 @@ export function App() {
 
     try {
       const fileA = await resolveTileFile(tileA);
-      const urlA = await renderSingleFloor(roomFile, fileA, corners);
+      const urlA = await renderSingleFloor(roomFile, fileA, corners, foregroundMaskFile);
       setRenderedUrlA(urlA);
       setViewMode("before-after");
     } catch (err) {
@@ -333,8 +418,8 @@ export function App() {
       ]);
 
       const [urlA, urlB] = await Promise.all([
-        renderSingleFloor(roomFile, fileA, corners),
-        renderSingleFloor(roomFile, fileB, corners),
+        renderSingleFloor(roomFile, fileA, corners, foregroundMaskFile),
+        renderSingleFloor(roomFile, fileB, corners, foregroundMaskFile),
       ]);
 
       setRenderedUrlA(urlA);
@@ -365,12 +450,23 @@ export function App() {
                 TileVision AI
               </h1>
               <p className="text-xs text-slate-400">
-                Deterministic Perspective Floor &amp; Tile Visualizer
+                1-Click AI Floor &amp; Under-Furniture Visualizer
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {roomFile && (
+              <button
+                type="button"
+                onClick={() => void runOneClickAutoPipeline(roomFile)}
+                disabled={isRendering}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                1-Click AI Auto-Render
+              </button>
+            )}
             {renderedUrlA && (
               <a
                 href={viewMode === "ab-compare" && renderedUrlB ? renderedUrlB : renderedUrlA}
@@ -403,12 +499,12 @@ export function App() {
               {isRendering ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Rendering...
+                  Processing...
                 </>
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  Render Floor
+                  Apply Tile
                 </>
               )}
             </button>
@@ -425,7 +521,7 @@ export function App() {
             <div className="mb-3 flex items-center justify-between">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
                 <ImagePlus className="h-4 w-4 text-cyan-400" />
-                1. Room Photo
+                1. Room Photo (Auto-AI)
               </h2>
               <button
                 type="button"
@@ -439,10 +535,10 @@ export function App() {
             <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 bg-slate-950/50 px-4 py-4 text-center transition hover:border-cyan-500/60 hover:bg-slate-900">
               <Upload className="h-5 w-5 text-slate-400" />
               <span className="text-xs font-medium text-slate-200">
-                {roomFile ? roomFile.name : "Choose room image (JPG, PNG, WEBP)"}
+                {roomFile ? roomFile.name : "Upload room photo for instant AI render"}
               </span>
               <span className="text-[11px] text-slate-500">
-                Min 300 × 300 px · Max 15 MB
+                Auto-detects floor, perspective &amp; furniture
               </span>
               <input
                 type="file"
@@ -471,16 +567,14 @@ export function App() {
               </label>
             </div>
 
-            {/* Tile A / Tile B slot switcher */}
             <div className="mb-3 grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setActiveSlot("A")}
-                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
-                  activeSlot === "A"
+                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${activeSlot === "A"
                     ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/40"
                     : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
-                }`}
+                  }`}
               >
                 <img
                   src={tileA.previewUrl}
@@ -500,11 +594,10 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setActiveSlot("B")}
-                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
-                  activeSlot === "B"
+                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${activeSlot === "B"
                     ? "border-violet-400 bg-violet-500/10 ring-1 ring-violet-400/40"
                     : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
-                }`}
+                  }`}
               >
                 <img
                   src={tileB.previewUrl}
@@ -522,7 +615,6 @@ export function App() {
               </button>
             </div>
 
-            {/* Sample tile presets for the active slot */}
             <p className="mb-2 text-[11px] text-slate-400">
               Select preset or upload custom image for{" "}
               <span className="font-semibold text-slate-200">Tile {activeSlot}</span>:
@@ -539,11 +631,10 @@ export function App() {
                     key={preset.id}
                     type="button"
                     onClick={() => handleSelectPreset(preset)}
-                    className={`group flex flex-col overflow-hidden rounded-xl border text-left transition ${
-                      isSelected
+                    className={`group flex flex-col overflow-hidden rounded-xl border text-left transition ${isSelected
                         ? activeBorder
                         : "border-slate-800 bg-slate-950/60 hover:border-slate-600"
-                    }`}
+                      }`}
                   >
                     <img
                       src={preset.dataUrl}
@@ -568,10 +659,9 @@ export function App() {
           <section className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
               <SlidersHorizontal className="h-4 w-4 text-cyan-400" />
-              3. Pattern &amp; Grout Controls
+              3. Pattern &amp; Realism Controls
             </h2>
 
-            {/* Layout */}
             <div>
               <label className="mb-1.5 block text-xs font-medium text-slate-300">
                 Layout Pattern
@@ -582,11 +672,10 @@ export function App() {
                     key={opt.value}
                     type="button"
                     onClick={() => setLayout(opt.value)}
-                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
-                      layout === opt.value
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${layout === opt.value
                         ? "bg-cyan-500 text-slate-950 shadow-sm"
                         : "text-slate-400 hover:text-white"
-                    }`}
+                      }`}
                   >
                     {opt.label}
                   </button>
@@ -594,7 +683,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Rotation */}
             <div>
               <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
                 <RotateCw className="h-3.5 w-3.5 text-slate-400" />
@@ -606,11 +694,10 @@ export function App() {
                     key={deg}
                     type="button"
                     onClick={() => setRotation(deg)}
-                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
-                      rotation === deg
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${rotation === deg
                         ? "bg-cyan-500 text-slate-950 shadow-sm"
                         : "text-slate-400 hover:text-white"
-                    }`}
+                      }`}
                   >
                     {deg}°
                   </button>
@@ -618,7 +705,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Tile Scale */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <label htmlFor="tile-scale" className="font-medium text-slate-300">
@@ -636,13 +722,8 @@ export function App() {
                 onChange={(e) => setTileScale(Number(e.target.value))}
                 className="h-1.5 w-full cursor-pointer rounded-lg bg-slate-800"
               />
-              <div className="mt-1 flex justify-between text-[10px] text-slate-500">
-                <span>0.2× (Dense)</span>
-                <span>3.0× (Large)</span>
-              </div>
             </div>
 
-            {/* Grout Color */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <label
@@ -671,11 +752,10 @@ export function App() {
                       type="button"
                       onClick={() => setGroutColor(swatch)}
                       aria-label={`Select grout color ${swatch}`}
-                      className={`h-6 w-6 rounded-full border transition ${
-                        groutColor.toUpperCase() === swatch
+                      className={`h-6 w-6 rounded-full border transition ${groutColor.toUpperCase() === swatch
                           ? "scale-110 border-cyan-400 ring-2 ring-cyan-400/40"
                           : "border-slate-700 hover:scale-105"
-                      }`}
+                        }`}
                       style={{ backgroundColor: swatch }}
                     />
                   ))}
@@ -683,7 +763,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Grout Thickness */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <label htmlFor="grout-thickness" className="font-medium text-slate-300">
@@ -701,13 +780,8 @@ export function App() {
                 onChange={(e) => setGroutThickness(Number(e.target.value))}
                 className="h-1.5 w-full cursor-pointer rounded-lg bg-slate-800"
               />
-              <div className="mt-1 flex justify-between text-[10px] text-slate-500">
-                <span>0 px (Seamless)</span>
-                <span>15 px (Wide)</span>
-              </div>
             </div>
 
-            {/* Surface Finish */}
             <div>
               <label className="mb-1.5 block text-xs font-medium text-slate-300">
                 Surface Finish
@@ -718,11 +792,10 @@ export function App() {
                     key={opt.value}
                     type="button"
                     onClick={() => setFinish(opt.value)}
-                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
-                      finish === opt.value
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${finish === opt.value
                         ? "bg-cyan-500 text-slate-950 shadow-sm"
                         : "text-slate-400 hover:text-white"
-                    }`}
+                      }`}
                   >
                     {opt.label}
                   </button>
@@ -730,7 +803,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Shadow Realism */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <label htmlFor="shadow-realism" className="font-medium text-slate-300">
@@ -750,41 +822,23 @@ export function App() {
                 onChange={(e) => setShadowIntensity(Number(e.target.value))}
                 className="h-1.5 w-full cursor-pointer rounded-lg bg-slate-800"
               />
-              <div className="mt-1 flex justify-between text-[10px] text-slate-500">
-                <span>0% (Flat)</span>
-                <span>100% (Deep Contact Shadows)</span>
-              </div>
             </div>
           </section>
         </aside>
 
-        {/* Right Workspace: Edit Corners, Before/After Wipe & Tile A vs B Comparison */}
+        {/* Right Workspace */}
         <section className="flex flex-col gap-4 lg:col-span-8">
           {/* Quick View Mode Tabs */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-3">
             <div className="inline-flex flex-wrap rounded-xl bg-slate-950/80 p-1">
               <button
                 type="button"
-                onClick={() => setViewMode("canvas")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  viewMode === "canvas"
-                    ? "bg-slate-800 text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <PencilRuler className="h-3.5 w-3.5 text-cyan-400" />
-                Edit Corners
-              </button>
-
-              <button
-                type="button"
                 disabled={!renderedUrlA || !roomUrl}
                 onClick={() => setViewMode("before-after")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                  viewMode === "before-after"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${viewMode === "before-after"
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
-                }`}
+                  }`}
               >
                 <Columns2 className="h-3.5 w-3.5 text-cyan-400" />
                 Before / After
@@ -794,11 +848,10 @@ export function App() {
                 type="button"
                 disabled={!renderedUrlA || !renderedUrlB}
                 onClick={() => setViewMode("ab-compare")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                  viewMode === "ab-compare"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${viewMode === "ab-compare"
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
-                }`}
+                  }`}
               >
                 <ArrowLeftRight className="h-3.5 w-3.5 text-violet-400" />
                 Tile A vs B
@@ -808,31 +861,39 @@ export function App() {
                 type="button"
                 disabled={!renderedUrlA}
                 onClick={() => setViewMode("preview")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                  viewMode === "preview"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${viewMode === "preview"
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
-                }`}
+                  }`}
               >
                 <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
                 Final Result
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setViewMode("canvas")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${viewMode === "canvas"
+                    ? "bg-slate-800 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                  }`}
+              >
+                <PencilRuler className="h-3.5 w-3.5 text-amber-400" />
+                Fine-Tune Manually (Optional)
               </button>
             </div>
 
             <p className="text-xs text-slate-400">
               {viewMode === "canvas"
-                ? foregroundMaskFile
-                  ? "Floor corners & furniture cutout ready for rendering"
-                  : "Outline wall corners & lift furniture on top"
+                ? "Optional: tweak AI floor corners or touch up furniture mask"
                 : viewMode === "before-after"
-                  ? "Drag slider between Original room and New Floor"
+                  ? "Drag slider between Original room and AI-rendered New Floor"
                   : viewMode === "ab-compare"
                     ? "Drag slider between Tile A (left) and Tile B (right)"
-                    : "Full perspective-warped result with shadow blending"}
+                    : "Full AI-detected floor with under-furniture realism"}
             </p>
           </div>
 
-          {/* Error Alert */}
           {errorMsg && (
             <div
               role="alert"
@@ -855,6 +916,7 @@ export function App() {
               <FloorCanvas
                 imageUrl={roomUrl}
                 corners={corners}
+                initialMaskB64={aiMaskB64}
                 onCornersChange={setCorners}
                 onNaturalSizeChange={handleNaturalSizeChange}
                 onMaskFileChange={setForegroundMaskFile}
@@ -868,17 +930,17 @@ export function App() {
                   leftUrl={roomUrl}
                   rightUrl={renderedUrlA}
                   leftLabel="Original"
-                  rightLabel="New Floor"
+                  rightLabel="New Floor (AI)"
                   rightSubLabel={tileA.label}
                 />
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <button
                     type="button"
                     onClick={() => setViewMode("canvas")}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-white"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-amber-500/50 hover:text-white"
                   >
-                    <PencilRuler className="h-3.5 w-3.5" />
-                    Edit Corners
+                    <PencilRuler className="h-3.5 w-3.5 text-amber-400" />
+                    Fine-Tune Corners / Furniture (Optional)
                   </button>
                   <a
                     href={renderedUrlA}
@@ -906,10 +968,10 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setViewMode("canvas")}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-white"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-amber-500/50 hover:text-white"
                   >
-                    <PencilRuler className="h-3.5 w-3.5" />
-                    Edit Corners
+                    <PencilRuler className="h-3.5 w-3.5 text-amber-400" />
+                    Fine-Tune Corners / Furniture (Optional)
                   </button>
                   <div className="flex flex-wrap items-center gap-2">
                     <a
@@ -946,10 +1008,10 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setViewMode("canvas")}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-white"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-amber-500/50 hover:text-white"
                   >
-                    <PencilRuler className="h-3.5 w-3.5" />
-                    Edit Corners
+                    <PencilRuler className="h-3.5 w-3.5 text-amber-400" />
+                    Fine-Tune Corners / Furniture (Optional)
                   </button>
                   <a
                     href={renderedUrlA}

@@ -20,6 +20,7 @@ type FurnitureTool = "magic-box" | "brush" | "eraser";
 export interface FloorCanvasProps {
   imageUrl?: string;
   corners: FloorCorners | null;
+  initialMaskB64?: string | null;
   onCornersChange: (corners: FloorCorners) => void;
   onNaturalSizeChange?: (size: { width: number; height: number }) => void;
   onMaskFileChange?: (maskFile: File | null) => void;
@@ -54,6 +55,7 @@ function clamp(val: number, min: number, max: number): number {
 export const FloorCanvas: React.FC<FloorCanvasProps> = ({
   imageUrl,
   corners,
+  initialMaskB64,
   onCornersChange,
   onNaturalSizeChange,
   onMaskFileChange,
@@ -204,6 +206,25 @@ export const FloorCanvas: React.FC<FloorCanvasProps> = ({
     observer.observe(container);
     return () => observer.disconnect();
   }, [naturalSize, recomputeDisplaySize]);
+
+  // Load AI-generated foreground mask when provided
+  useEffect(() => {
+    if (!initialMaskB64 || !naturalSize) return;
+    let cancelled = false;
+
+    const loadAiMask = async () => {
+      const res = await fetch(`data:image/png;base64,${initialMaskB64}`);
+      const blob = await res.blob();
+      if (cancelled) return;
+      await mergeGrabCutMaskBlob(blob);
+    };
+
+    void loadAiMask();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialMaskB64, naturalSize]);
 
   // Render room photo, translucent furniture cutout mask, floor polygon/handles, and active tool overlay
   useEffect(() => {
@@ -653,11 +674,10 @@ export const FloorCanvas: React.FC<FloorCanvasProps> = ({
           <button
             type="button"
             onClick={() => setStageMode("corners")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
-              stageMode === "corners"
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${stageMode === "corners"
                 ? "bg-cyan-500 text-slate-950 shadow-sm"
                 : "text-slate-400 hover:text-white"
-            }`}
+              }`}
           >
             <PencilRuler className="h-3.5 w-3.5" />
             1. Floor Corners
@@ -665,11 +685,10 @@ export const FloorCanvas: React.FC<FloorCanvasProps> = ({
           <button
             type="button"
             onClick={() => setStageMode("furniture")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
-              stageMode === "furniture"
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${stageMode === "furniture"
                 ? "bg-emerald-500 text-slate-950 shadow-sm"
                 : "text-slate-400 hover:text-white"
-            }`}
+              }`}
           >
             <BoxSelect className="h-3.5 w-3.5" />
             2. Keep Furniture on Top
@@ -734,11 +753,10 @@ export const FloorCanvas: React.FC<FloorCanvasProps> = ({
             <button
               type="button"
               onClick={() => setFurnitureTool("magic-box")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                furnitureTool === "magic-box"
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${furnitureTool === "magic-box"
                   ? "bg-emerald-500 text-slate-950"
                   : "border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
-              }`}
+                }`}
             >
               <BoxSelect className="h-3.5 w-3.5" />
               Magic Box Select
@@ -746,11 +764,10 @@ export const FloorCanvas: React.FC<FloorCanvasProps> = ({
             <button
               type="button"
               onClick={() => setFurnitureTool("brush")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                furnitureTool === "brush"
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${furnitureTool === "brush"
                   ? "bg-cyan-500 text-slate-950"
                   : "border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
-              }`}
+                }`}
             >
               <Paintbrush className="h-3.5 w-3.5" />
               Brush
@@ -758,11 +775,10 @@ export const FloorCanvas: React.FC<FloorCanvasProps> = ({
             <button
               type="button"
               onClick={() => setFurnitureTool("eraser")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                furnitureTool === "eraser"
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${furnitureTool === "eraser"
                   ? "bg-rose-500 text-white"
                   : "border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
-              }`}
+                }`}
             >
               <Eraser className="h-3.5 w-3.5" />
               Eraser

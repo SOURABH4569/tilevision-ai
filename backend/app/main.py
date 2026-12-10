@@ -25,6 +25,23 @@ from app.schemas import (
     RoomValidationResponse,
 )
 
+from app.engine.auto_scene import analyze_room_scene, load_scene_models
+from app.engine.homography import (
+    apply_floor_perspective,
+    auto_segment_furniture_grabcut,
+    decode_foreground_mask,
+)
+from app.engine.tiler import generate_tiled_surface
+from app.engine.validator import ImageValidationError, validate_and_decode_image
+from app.schemas import (
+    AutoAnalyzeRoomResponse,
+    AutoSelectFurnitureParams,
+    HealthResponse,
+    RenderFloorParams,
+    RoomValidationResponse,
+)
+
+
 app = FastAPI(title="TileVision AI Engine", version="0.2.0")
 
 app.add_middleware(
@@ -49,6 +66,10 @@ def _format_validation_error(exc: ValidationError) -> str:
         messages.append(f"{loc}: {msg}" if loc else msg)
     return "; ".join(messages) or "Invalid request parameters."
 
+@app.on_event("startup")
+def preload_ai_models() -> None:
+    """Warm up SegFormer & Depth Anything V2 models in memory."""
+    load_scene_models()
 
 @app.get("/health", response_model=HealthResponse)
 def health_check() -> HealthResponse:
@@ -78,6 +99,27 @@ async def validate_room_image(file: UploadFile = File(...)) -> RoomValidationRes
         status="ready_for_floor_selection",
     )
 
+@app.post("/api/v1/auto-analyze-room", response_model=AutoAnalyzeRoomResponse)
+async def auto_analyze_room(
+    room_image: UploadFile = File(...),
+) -> AutoAnalyzeRoomResponse:
+    """Auto-detect wall-to-wall floor corners and foreground furniture via AI."""
+    room_bytes = await room_image.read()
+    try:
+        room_bgr = validate_and_decode_image(
+            room_bytes, filename=room_image.filename or None
+        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid room_image: {exc}") from exc
+
+    try:
+        analysis = analyze_room_scene(room_bgr)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Scene analysis failed: {exc}"
+        ) from exc
+
+    return AutoAnalyzeRoomResponse(**analysis)
 
 @app.post("/api/v1/auto-select-furniture")
 async def auto_select_furniture(
@@ -214,3 +256,4 @@ async def render_floor(
         media_type="image/jpeg",
         headers={"Content-Disposition": 'inline; filename="rendered_floor.jpg"'},
     )
+
