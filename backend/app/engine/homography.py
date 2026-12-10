@@ -161,15 +161,15 @@ def _apply_finish_and_luminance(
     room_bgr: np.ndarray,
     warped_bgr: np.ndarray,
     mask_alpha: np.ndarray,
-    shadow_intensity: float = 0.6,
+    shadow_intensity: float = 0.65,
     finish: FinishType = "matte",
 ) -> np.ndarray:
-    """Preserve room floor shadows in LAB space and apply tile surface finish."""
+    """Transfer multi-scale room lighting, real floor shadows, and surface reflections."""
     normalized_finish = finish.strip().lower()
     if normalized_finish not in ("matte", "satin", "glossy"):
         raise ValueError(f"Unsupported finish '{finish}'. Allowed: matte, satin, glossy.")
 
-    floor_region = mask_alpha[:, :, 0] > 0.5
+    floor_region = mask_alpha[:, :, 0] > 0.35
     if not np.any(floor_region):
         return warped_bgr
 
@@ -177,39 +177,54 @@ def _apply_finish_and_luminance(
     warped_lab = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
 
     room_l = room_lab[:, :, 0]
-
-    # Smooth the original floor luminance so broad lighting/shadows transfer
-    # without leaking high-frequency old floor textures (grain, old grout).
     min_dim = min(room_bgr.shape[:2])
-    blur_k = max(15, (min_dim // 40) | 1)
-    illum_l = cv2.GaussianBlur(room_l, (blur_k, blur_k), 0)
 
-    baseline_l = float(np.percentile(illum_l[floor_region], 75))
+    # Multi-scale illumination map:
+    # 1) Broad lighting (window glow vs corner falloff)
+    broad_k = max(25, (min_dim // 18) | 1)
+    broad_illum = cv2.GaussianBlur(room_l, (broad_k, broad_k), 0)
+
+    # 2) Medium-scale furniture/sofa cast shadows (smooths out old tile grout lines while keeping shadows)
+    med_k = max(11, (min_dim // 55) | 1)
+    med_illum = cv2.medianBlur(room_l.astype(np.uint8), med_k).astype(np.float32)
+    med_illum = cv2.GaussianBlur(med_illum, (med_k, med_k), 0)
+
+    combined_illum = 0.45 * broad_illum + 0.55 * med_illum
+    baseline_l = float(np.percentile(combined_illum[floor_region], 72))
     baseline_l = max(baseline_l, 1.0)
 
-    rel_illum = np.clip(illum_l / baseline_l, 0.55, 1.15)
-    if shadow_intensity > 0.0:
-        factor = 1.0 + float(shadow_intensity) * (rel_illum - 1.0)
+    # Allow deep, realistic shadows (down to 0.25x brightness) and natural sunlit highlights (up to 1.28x)
+    rel_illum = np.clip(combined_illum / baseline_l, 0.25, 1.28)
+    strength = float(np.clip(shadow_intensity, 0.0, 1.0)) * 1.25
+
+    if strength > 0.0:
+        factor = np.clip(1.0 + strength * (rel_illum - 1.0), 0.22, 1.35)
         warped_lab[:, :, 0] = warped_lab[:, :, 0] * factor
 
-    # Apply surface finish specular reflection & micro-contrast
+        # Real shadows have slightly richer color depth rather than looking washed-out grey
+        shadow_boost = 1.0 + 0.14 * np.clip(1.0 - rel_illum, 0.0, 0.75) * strength
+        warped_lab[:, :, 1] = 128.0 + (warped_lab[:, :, 1] - 128.0) * shadow_boost
+        warped_lab[:, :, 2] = 128.0 + (warped_lab[:, :, 2] - 128.0) * shadow_boost
+
+    # Surface finish specular reflections (window/light bounce on satin & glossy tiles)
     if normalized_finish != "matte":
         tile_l = warped_lab[:, :, 0]
         if normalized_finish == "satin":
-            spec_gain = 14.0
-            contrast_gain = 1.04
+            spec_gain = 18.0
+            contrast_gain = 1.05
         else:  # glossy
-            spec_gain = 30.0
-            contrast_gain = 1.09
+            spec_gain = 38.0
+            contrast_gain = 1.12
 
-        # Highlight sheen driven by bright illumination zones in the room
-        highlight_map = np.clip((rel_illum - 0.82) / 0.33, 0.0, 1.0)
-        specular_lift = spec_gain * (highlight_map ** 1.4)
+        highlight_map = np.clip((rel_illum - 0.85) / 0.40, 0.0, 1.0)
+        specular_lift = spec_gain * (highlight_map ** 1.5)
         mean_l = float(np.mean(tile_l[floor_region]))
         tile_l = mean_l + (tile_l - mean_l) * contrast_gain + specular_lift
         warped_lab[:, :, 0] = tile_l
 
     warped_lab[:, :, 0] = np.clip(warped_lab[:, :, 0], 0.0, 255.0)
+    warped_lab[:, :, 1] = np.clip(warped_lab[:, :, 1], 0.0, 255.0)
+    warped_lab[:, :, 2] = np.clip(warped_lab[:, :, 2], 0.0, 255.0)
     return cv2.cvtColor(warped_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
@@ -218,39 +233,55 @@ def _apply_contact_shadows(
     fg_alpha: np.ndarray,
     shadow_intensity: float,
 ) -> np.ndarray:
-    """Darken tiled floor pixels directly beneath foreground furniture edges."""
+    """Render realistic two-stage under-furniture shadows:
+    1) Tight dark ambient occlusion where sofa/table legs meet the floor
+    2) Broad soft cast shadow underneath and around furniture bases
+    """
     if shadow_intensity <= 0.0:
         return floor_bgr
 
-    fg_binary = (fg_alpha[:, :, 0] > 0.35).astype(np.float32)
-    if not np.any(fg_binary):
+    fg_soft = np.clip(fg_alpha[:, :, 0], 0.0, 1.0).astype(np.float32)
+    if not np.any(fg_soft > 0.2):
         return floor_bgr
 
-    min_dim = min(floor_bgr.shape[:2])
-    shift_px = max(3, min(8, min_dim // 160))
-    dilate_k = max(5, (min_dim // 120) | 1)
+    h, w = floor_bgr.shape[:2]
+    min_dim = min(h, w)
+    strength = float(np.clip(shadow_intensity, 0.0, 1.0))
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
-    dilated = cv2.dilate(fg_binary, kernel)
-
-    shift_matrix = np.float32([[1.0, 0.0, 0.0], [0.0, 1.0, float(shift_px)]])
-    shifted_down = cv2.warpAffine(
-        fg_binary,
-        shift_matrix,
-        (floor_bgr.shape[1], floor_bgr.shape[0]),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0.0,
+    # Stage 1: Tight contact occlusion right beneath furniture edges (4-10 px)
+    tight_shift = max(4, min(10, min_dim // 110))
+    tight_k = max(7, (min_dim // 95) | 1)
+    tight_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tight_k, tight_k))
+    tight_dil = cv2.dilate(fg_soft, tight_kernel)
+    tight_mat = np.float32([[1.0, 0.0, 0.0], [0.0, 1.0, float(tight_shift)]])
+    tight_shifted = cv2.warpAffine(fg_soft, tight_mat, (w, h), borderValue=0.0)
+    tight_ao = cv2.GaussianBlur(
+        np.clip(0.7 * tight_shifted + 0.3 * tight_dil, 0.0, 1.0),
+        (0, 0),
+        sigmaX=max(3.5, min_dim / 160.0),
+        sigmaY=max(3.5, min_dim / 160.0),
     )
 
-    contact_seed = np.clip(0.65 * shifted_down + 0.35 * dilated, 0.0, 1.0)
-    blur_sigma = max(4.0, min_dim / 140.0)
-    contact_ao = cv2.GaussianBlur(contact_seed, (0, 0), sigmaX=blur_sigma, sigmaY=blur_sigma)
+    # Stage 2: Broad soft ambient shadow under sofas, beds & tables (16-32 px)
+    broad_shift = max(14, min(32, min_dim // 32))
+    broad_k = max(19, (min_dim // 35) | 1)
+    broad_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (broad_k, broad_k))
+    broad_dil = cv2.dilate(fg_soft, broad_kernel)
+    broad_mat = np.float32([[1.0, 0.0, 0.0], [0.0, 1.0, float(broad_shift)]])
+    broad_shifted = cv2.warpAffine(fg_soft, broad_mat, (w, h), borderValue=0.0)
+    broad_ao = cv2.GaussianBlur(
+        np.clip(0.65 * broad_shifted + 0.35 * broad_dil, 0.0, 1.0),
+        (0, 0),
+        sigmaX=max(12.0, min_dim / 45.0),
+        sigmaY=max(10.0, min_dim / 55.0),
+    )
 
-    # Keep shadow strictly outside the solid furniture body and smoothly fade outward
-    contact_halo = np.clip(contact_ao * (1.0 - fg_binary * 0.85), 0.0, 1.0)
-    darken_strength = 0.42 * float(np.clip(shadow_intensity, 0.0, 1.0))
-    shade_factor = (1.0 - darken_strength * contact_halo)[..., np.newaxis]
+    outside_fg = np.clip(1.0 - fg_soft * 0.92, 0.0, 1.0)
+    tight_halo = tight_ao * outside_fg
+    broad_halo = broad_ao * outside_fg
+
+    darken = np.clip(strength * (0.58 * tight_halo + 0.36 * broad_halo), 0.0, 0.78)
+    shade_factor = (1.0 - darken)[..., np.newaxis]
 
     shaded = floor_bgr.astype(np.float32) * shade_factor
     return np.clip(np.round(shaded), 0, 255).astype(np.uint8)
@@ -320,27 +351,14 @@ def apply_floor_perspective(
     tiled_canvas: np.ndarray,
     corners: Sequence[Sequence[float]] | np.ndarray,
     *,
+    floor_mask: np.ndarray | None = None,
     foreground_mask: np.ndarray | None = None,
     shadow_intensity: float = 0.6,
     finish: FinishType = "matte",
     feather_kernel: int = 5,
     fg_feather_sigma: float = 1.5,
 ) -> np.ndarray:
-    """Warp a flat tiled canvas onto 4 wall-to-wall floor corners and composite cleanly.
-
-    Args:
-        room_img: Target room photograph as OpenCV BGR ndarray.
-        tiled_canvas: Flat seamless tiled surface as OpenCV BGR ndarray.
-        corners: 4 [x, y] points ordered [top-left, top-right, bottom-right, bottom-left].
-        foreground_mask: Optional mask marking furniture sitting ON TOP of the floor.
-        shadow_intensity: Strength in [0, 1] for floor shadows & contact occlusion.
-        finish: Tile surface finish ('matte', 'satin', or 'glossy').
-        feather_kernel: Odd kernel size for anti-aliased floor boundary feathering.
-        fg_feather_sigma: Edge feather sigma (default 1.5px) for foreground cutout.
-
-    Returns:
-        Composited OpenCV BGR uint8 image with the same dimensions as room_img.
-    """
+    """Warp a flat tiled canvas onto 4 floor corners, clip to floor_mask, and composite."""
     room_bgr = _normalize_bgr(room_img, "room_img")
     tile_bgr = _normalize_bgr(tiled_canvas, "tiled_canvas")
     dst_pts = _parse_corners(corners)
@@ -374,6 +392,16 @@ def apply_floor_perspective(
         feather_kernel=feather_kernel,
     )
 
+    # Intersect perspective quad with AI-detected floor_mask so walls/doors stay untouched
+    if floor_mask is not None:
+        ai_floor_alpha = _normalize_foreground_mask(
+            floor_mask,
+            height=room_h,
+            width=room_w,
+            feather_sigma=1.5,
+        )
+        floor_alpha = np.minimum(floor_alpha, ai_floor_alpha)
+
     relit_warped = _apply_finish_and_luminance(
         room_bgr=room_bgr,
         warped_bgr=warped,
@@ -382,14 +410,12 @@ def apply_floor_perspective(
         finish=finish,
     )
 
-    # Composite wall-to-wall tiled floor onto room background
     composited = (
         relit_warped.astype(np.float32) * floor_alpha
         + room_bgr.astype(np.float32) * (1.0 - floor_alpha)
     )
     composited_uint8 = np.clip(np.round(composited), 0, 255).astype(np.uint8)
 
-    # Composite foreground furniture cutout + ambient contact shadow if provided
     if foreground_mask is not None:
         fg_alpha = _normalize_foreground_mask(
             foreground_mask,

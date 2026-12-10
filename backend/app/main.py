@@ -168,6 +168,7 @@ async def render_floor(
     tile_scale: float = Form(1.0),
     shadow_intensity: float = Form(0.6),
     finish: str = Form("matte"),
+    floor_mask: UploadFile | None = File(None),
     foreground_mask: UploadFile | None = File(None),
 ) -> StreamingResponse:
     """Render a tile texture under furniture with cutouts, contact shadows, and finish."""
@@ -204,6 +205,21 @@ async def render_floor(
 
     room_h, room_w = room_bgr.shape[:2]
 
+    floor_mask_arr: np.ndarray | None = None
+    if floor_mask is not None:
+        floor_bytes = await floor_mask.read()
+        if floor_bytes:
+            try:
+                floor_mask_arr = decode_foreground_mask(
+                    floor_bytes,
+                    target_width=room_w,
+                    target_height=room_h,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid floor_mask: {exc}"
+                ) from exc
+
     fg_mask_arr: np.ndarray | None = None
     if foreground_mask is not None:
         mask_bytes = await foreground_mask.read()
@@ -236,6 +252,7 @@ async def render_floor(
             room_img=room_bgr,
             tiled_canvas=tiled_canvas,
             corners=params.corners,
+            floor_mask=floor_mask_arr,
             foreground_mask=fg_mask_arr,
             shadow_intensity=params.shadow_intensity,
             finish=params.finish,
@@ -256,4 +273,3 @@ async def render_floor(
         media_type="image/jpeg",
         headers={"Content-Disposition": 'inline; filename="rendered_floor.jpg"'},
     )
-

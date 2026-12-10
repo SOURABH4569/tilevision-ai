@@ -86,10 +86,11 @@ async function base64PngToFile(b64: string, filename: string): Promise<File> {
 export function App() {
   const tilePresets = useMemo<TilePreset[]>(() => buildTilePresets(), []);
 
-  // Room & AI/Manual furniture cutout state
+  // Room, AI floor boundary & furniture cutout state
   const [roomFile, setRoomFile] = useState<File | null>(null);
   const [roomUrl, setRoomUrl] = useState<string>("");
   const [corners, setCorners] = useState<FloorCorners | null>(null);
+  const [floorMaskFile, setFloorMaskFile] = useState<File | null>(null);
   const [foregroundMaskFile, setForegroundMaskFile] = useState<File | null>(null);
   const [aiMaskB64, setAiMaskB64] = useState<string | null>(null);
 
@@ -105,7 +106,7 @@ export function App() {
   // Tiling, grout, finish & lighting parameters
   const [layout, setLayout] = useState<LayoutMode>("straight");
   const [rotation, setRotation] = useState<RotationAngle>(0);
-  const [tileScale, setTileScale] = useState<number>(0.75);
+  const [tileScale, setTileScale] = useState<number>(0.45);
   const [groutColor, setGroutColor] = useState<string>("#D1D5DB");
   const [groutThickness, setGroutThickness] = useState<number>(4);
   const [finish, setFinish] = useState<FinishMode>("satin");
@@ -171,7 +172,8 @@ export function App() {
       targetRoomFile: File,
       targetTileFile: File,
       targetCorners: FloorCorners,
-      targetMaskFile: File | null
+      targetFloorMask: File | null,
+      targetFgMaskFile: File | null
     ): Promise<string> => {
       const formData = new FormData();
       formData.append("room_image", targetRoomFile);
@@ -184,8 +186,11 @@ export function App() {
       formData.append("tile_scale", String(tileScale));
       formData.append("shadow_intensity", String(shadowIntensity));
       formData.append("finish", finish);
-      if (targetMaskFile) {
-        formData.append("foreground_mask", targetMaskFile);
+      if (targetFloorMask) {
+        formData.append("floor_mask", targetFloorMask);
+      }
+      if (targetFgMaskFile) {
+        formData.append("foreground_mask", targetFgMaskFile);
       }
 
       const response = await fetch(`${API_BASE_URL}/api/v1/render-floor`, {
@@ -214,7 +219,7 @@ export function App() {
   const runOneClickAutoPipeline = useCallback(
     async (targetFile: File) => {
       setIsRendering(true);
-      setRenderingLabel("Step 1/2: AI detecting floor, 3D perspective & furniture...");
+      setRenderingLabel("Step 1/2: AI detecting wall-safe floor & furniture...");
       setErrorMsg(null);
 
       try {
@@ -241,19 +246,22 @@ export function App() {
         setCorners(analysis.auto_corners);
         setAiMaskB64(analysis.furniture_mask_b64);
 
-        const maskFile = await base64PngToFile(
-          analysis.furniture_mask_b64,
-          "ai_furniture_mask.png"
-        );
-        setForegroundMaskFile(maskFile);
+        const [aiFloorFile, fgMaskFile] = await Promise.all([
+          base64PngToFile(analysis.floor_mask_b64, "ai_floor_mask.png"),
+          base64PngToFile(analysis.furniture_mask_b64, "ai_furniture_mask.png"),
+        ]);
 
-        setRenderingLabel("Step 2/2: Rendering realistic floor under furniture...");
+        setFloorMaskFile(aiFloorFile);
+        setForegroundMaskFile(fgMaskFile);
+
+        setRenderingLabel("Step 2/2: Rendering 3D perspective tiles under furniture...");
         const fileA = await resolveTileFile(tileA);
         const urlA = await renderSingleFloor(
           targetFile,
           fileA,
           analysis.auto_corners,
-          maskFile
+          aiFloorFile,
+          fgMaskFile
         );
         setRenderedUrlA(urlA);
         setViewMode("before-after");
@@ -277,6 +285,7 @@ export function App() {
     setErrorMsg(null);
     setRoomFile(file);
     setCorners(null);
+    setFloorMaskFile(null);
     setForegroundMaskFile(null);
     setAiMaskB64(null);
     setRenderedUrlA("");
@@ -291,6 +300,7 @@ export function App() {
       const { file, dataUrl } = await generateSampleRoomFile();
       setRoomFile(file);
       setCorners(null);
+      setFloorMaskFile(null);
       setForegroundMaskFile(null);
       setAiMaskB64(null);
       setRenderedUrlA("");
@@ -325,6 +335,12 @@ export function App() {
     },
     []
   );
+
+  const handleCornersManualChange = (nextCorners: FloorCorners) => {
+    setCorners(nextCorners);
+    // Clear AI floor clip if user manually drags corners outside detected floor
+    setFloorMaskFile(null);
+  };
 
   const handleAutoSelectFurniture = useCallback(
     async (bbox: BoundingBox): Promise<Blob> => {
@@ -383,7 +399,13 @@ export function App() {
 
     try {
       const fileA = await resolveTileFile(tileA);
-      const urlA = await renderSingleFloor(roomFile, fileA, corners, foregroundMaskFile);
+      const urlA = await renderSingleFloor(
+        roomFile,
+        fileA,
+        corners,
+        floorMaskFile,
+        foregroundMaskFile
+      );
       setRenderedUrlA(urlA);
       setViewMode("before-after");
     } catch (err) {
@@ -418,8 +440,8 @@ export function App() {
       ]);
 
       const [urlA, urlB] = await Promise.all([
-        renderSingleFloor(roomFile, fileA, corners, foregroundMaskFile),
-        renderSingleFloor(roomFile, fileB, corners, foregroundMaskFile),
+        renderSingleFloor(roomFile, fileA, corners, floorMaskFile, foregroundMaskFile),
+        renderSingleFloor(roomFile, fileB, corners, floorMaskFile, foregroundMaskFile),
       ]);
 
       setRenderedUrlA(urlA);
@@ -514,7 +536,7 @@ export function App() {
 
       {/* Main Workspace */}
       <main className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
-        {/* Left Sidebar: Uploads, Presets & Controls */}
+        {/* Left Sidebar */}
         <aside className="flex flex-col gap-5 lg:col-span-4">
           {/* 1. Room Photo Upload */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
@@ -571,10 +593,11 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setActiveSlot("A")}
-                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${activeSlot === "A"
+                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
+                  activeSlot === "A"
                     ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/40"
                     : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
-                  }`}
+                }`}
               >
                 <img
                   src={tileA.previewUrl}
@@ -594,10 +617,11 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setActiveSlot("B")}
-                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${activeSlot === "B"
+                className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
+                  activeSlot === "B"
                     ? "border-violet-400 bg-violet-500/10 ring-1 ring-violet-400/40"
                     : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
-                  }`}
+                }`}
               >
                 <img
                   src={tileB.previewUrl}
@@ -631,10 +655,11 @@ export function App() {
                     key={preset.id}
                     type="button"
                     onClick={() => handleSelectPreset(preset)}
-                    className={`group flex flex-col overflow-hidden rounded-xl border text-left transition ${isSelected
+                    className={`group flex flex-col overflow-hidden rounded-xl border text-left transition ${
+                      isSelected
                         ? activeBorder
                         : "border-slate-800 bg-slate-950/60 hover:border-slate-600"
-                      }`}
+                    }`}
                   >
                     <img
                       src={preset.dataUrl}
@@ -655,7 +680,7 @@ export function App() {
             </div>
           </section>
 
-          {/* 3. Layout, Rotation, Scale & Grout Controls */}
+          {/* 3. Pattern & Realism Controls */}
           <section className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
               <SlidersHorizontal className="h-4 w-4 text-cyan-400" />
@@ -672,10 +697,11 @@ export function App() {
                     key={opt.value}
                     type="button"
                     onClick={() => setLayout(opt.value)}
-                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${layout === opt.value
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                      layout === opt.value
                         ? "bg-cyan-500 text-slate-950 shadow-sm"
                         : "text-slate-400 hover:text-white"
-                      }`}
+                    }`}
                   >
                     {opt.label}
                   </button>
@@ -694,10 +720,11 @@ export function App() {
                     key={deg}
                     type="button"
                     onClick={() => setRotation(deg)}
-                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${rotation === deg
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                      rotation === deg
                         ? "bg-cyan-500 text-slate-950 shadow-sm"
                         : "text-slate-400 hover:text-white"
-                      }`}
+                    }`}
                   >
                     {deg}°
                   </button>
@@ -752,10 +779,11 @@ export function App() {
                       type="button"
                       onClick={() => setGroutColor(swatch)}
                       aria-label={`Select grout color ${swatch}`}
-                      className={`h-6 w-6 rounded-full border transition ${groutColor.toUpperCase() === swatch
+                      className={`h-6 w-6 rounded-full border transition ${
+                        groutColor.toUpperCase() === swatch
                           ? "scale-110 border-cyan-400 ring-2 ring-cyan-400/40"
                           : "border-slate-700 hover:scale-105"
-                        }`}
+                      }`}
                       style={{ backgroundColor: swatch }}
                     />
                   ))}
@@ -792,10 +820,11 @@ export function App() {
                     key={opt.value}
                     type="button"
                     onClick={() => setFinish(opt.value)}
-                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${finish === opt.value
+                    className={`rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                      finish === opt.value
                         ? "bg-cyan-500 text-slate-950 shadow-sm"
                         : "text-slate-400 hover:text-white"
-                      }`}
+                    }`}
                   >
                     {opt.label}
                   </button>
@@ -828,17 +857,17 @@ export function App() {
 
         {/* Right Workspace */}
         <section className="flex flex-col gap-4 lg:col-span-8">
-          {/* Quick View Mode Tabs */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-3">
             <div className="inline-flex flex-wrap rounded-xl bg-slate-950/80 p-1">
               <button
                 type="button"
                 disabled={!renderedUrlA || !roomUrl}
                 onClick={() => setViewMode("before-after")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${viewMode === "before-after"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  viewMode === "before-after"
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
-                  }`}
+                }`}
               >
                 <Columns2 className="h-3.5 w-3.5 text-cyan-400" />
                 Before / After
@@ -848,10 +877,11 @@ export function App() {
                 type="button"
                 disabled={!renderedUrlA || !renderedUrlB}
                 onClick={() => setViewMode("ab-compare")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${viewMode === "ab-compare"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  viewMode === "ab-compare"
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
-                  }`}
+                }`}
               >
                 <ArrowLeftRight className="h-3.5 w-3.5 text-violet-400" />
                 Tile A vs B
@@ -861,10 +891,11 @@ export function App() {
                 type="button"
                 disabled={!renderedUrlA}
                 onClick={() => setViewMode("preview")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${viewMode === "preview"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  viewMode === "preview"
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
-                  }`}
+                }`}
               >
                 <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
                 Final Result
@@ -873,10 +904,11 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setViewMode("canvas")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${viewMode === "canvas"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  viewMode === "canvas"
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
-                  }`}
+                }`}
               >
                 <PencilRuler className="h-3.5 w-3.5 text-amber-400" />
                 Fine-Tune Manually (Optional)
@@ -917,7 +949,7 @@ export function App() {
                 imageUrl={roomUrl}
                 corners={corners}
                 initialMaskB64={aiMaskB64}
-                onCornersChange={setCorners}
+                onCornersChange={handleCornersManualChange}
                 onNaturalSizeChange={handleNaturalSizeChange}
                 onMaskFileChange={setForegroundMaskFile}
                 onAutoSelectFurniture={handleAutoSelectFurniture}

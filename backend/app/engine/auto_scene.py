@@ -133,10 +133,10 @@ def load_scene_models(force_reload: bool = False) -> _SceneModelBundle:
 def _guided_filter_gray(
     guide_gray: np.ndarray,
     src_mask: np.ndarray,
-    radius: int = 6,
-    eps: float = 1e-3,
+    radius: int = 8,
+    eps: float = 1e-4,
 ) -> np.ndarray:
-    """Apply fast edge-preserving Guided Filter (or cv2.ximgproc.guidedFilter if present)."""
+    """Fast edge-preserving Guided Filter for sub-pixel alpha matting."""
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
         guide_u8 = np.clip(guide_gray * 255.0, 0, 255).astype(np.uint8)
         filtered = cv2.ximgproc.guidedFilter(
@@ -167,28 +167,113 @@ def _guided_filter_gray(
     return np.clip(mean_a * guide_f + mean_b, 0.0, 1.0).astype(np.float32)
 
 
-def refine_mask_boundaries(
+def refine_furniture_alpha_matte(
     raw_mask: np.ndarray,
     room_bgr: np.ndarray,
-    *,
-    close_kernel: int = 5,
-    guide_radius: int = 6,
 ) -> np.ndarray:
-    """Refine segmentation boundaries via morphological closing and edge-preserving guided filter."""
+    """Background-remover style Trimap + GrabCut + Guided Alpha Matting (0..255 soft alpha)
+    so thin sofa/table legs and curtain edges cut out cleanly without jagged pixels.
+    """
+    h, w = room_bgr.shape[:2]
     binary = (raw_mask > 0).astype(np.uint8) * 255
     if not np.any(binary):
-        return np.zeros(room_bgr.shape[:2], dtype=np.uint8)
+        return np.zeros((h, w), dtype=np.uint8)
 
-    k = max(3, close_kernel | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    # Build trimap: definite foreground (eroded), unknown boundary band (dilated - eroded)
+    erode_k = max(5, (min(h, w) // 130) | 1)
+    dilate_k = max(13, (min(h, w) // 55) | 1)
+    erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_k, erode_k))
+    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
 
+    sure_fg = cv2.erode(binary, erode_kernel)
+    probable_fg = cv2.dilate(binary, dilate_kernel)
+
+    # Run Trimap-initialized GrabCut to snap boundaries onto real object edges (legs, bases)
+    if np.any(sure_fg > 0) and np.any(probable_fg == 0):
+        gc_mask = np.full((h, w), cv2.GC_BGD, dtype=np.uint8)
+        gc_mask[probable_fg > 0] = cv2.GC_PR_FGD
+        gc_mask[sure_fg > 0] = cv2.GC_FGD
+
+        bgd_model = np.zeros((1, 65), dtype=np.float64)
+        fgd_model = np.zeros((1, 65), dtype=np.float64)
+        try:
+            cv2.grabCut(
+                room_bgr,
+                gc_mask,
+                None,
+                bgd_model,
+                fgd_model,
+                3,
+                cv2.GC_INIT_WITH_MASK,
+            )
+            snapped = np.where(
+                (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
+                1.0,
+                0.0,
+            ).astype(np.float32)
+        except cv2.error:
+            snapped = binary.astype(np.float32) / 255.0
+    else:
+        snapped = binary.astype(np.float32) / 255.0
+
+    # Preserve thin legs from raw mask that erosion might have thinned out
+    raw_soft = binary.astype(np.float32) / 255.0
+    combined_soft = np.maximum(snapped, raw_soft * 0.85)
+
+    # Sub-pixel edge-aware alpha matting using room luminance as high-res guide
     guide_gray = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    soft_mask = closed.astype(np.float32) / 255.0
+    alpha_matte = _guided_filter_gray(guide_gray, combined_soft, radius=9, eps=1.5e-4)
 
-    refined_soft = _guided_filter_gray(guide_gray, soft_mask, radius=guide_radius, eps=1e-3)
-    refined_bin = np.where(refined_soft >= 0.48, 255, 0).astype(np.uint8)
-    return np.ascontiguousarray(refined_bin)
+    # Contrast-stretch the alpha transition band for crisp, anti-aliased cutout edges
+    alpha_matte = np.clip((alpha_matte - 0.18) / (0.82 - 0.18), 0.0, 1.0)
+    return np.ascontiguousarray(np.round(alpha_matte * 255.0).astype(np.uint8))
+
+
+def refine_floor_alpha_matte(
+    raw_floor_mask: np.ndarray,
+    furniture_alpha: np.ndarray,
+    room_bgr: np.ndarray,
+) -> np.ndarray:
+    """Build a wall-snapped, gap-free floor alpha matte that extends cleanly under furniture."""
+    h, w = room_bgr.shape[:2]
+    floor_bin = (raw_floor_mask > 0).astype(np.uint8) * 255
+    if not np.any(floor_bin):
+        return np.zeros((h, w), dtype=np.uint8)
+
+    # 1. Close internal gaps & extend slightly into wall baseboards
+    k_close = max(19, (min(h, w) // 25) | 1)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
+    filled_floor = cv2.morphologyEx(floor_bin, cv2.MORPH_CLOSE, close_kernel)
+
+    # 2. Extend floor footprint underneath floor-touching furniture (sofas, tables, beds)
+    if np.any(furniture_alpha > 40):
+        furn_bin = (furniture_alpha > 40).astype(np.uint8)
+        dil_k = max(15, (min(h, w) // 35) | 1)
+        dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k))
+        floor_contact = cv2.dilate((filled_floor > 0).astype(np.uint8), dil_kernel)
+
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(furn_bin, connectivity=8)
+        under_furn = np.zeros((h, w), dtype=np.uint8)
+        for cid in range(1, num_labels):
+            if stats[cid, cv2.CC_STAT_AREA] < 36:
+                continue
+            comp = labels == cid
+            if np.any(floor_contact[comp] > 0):
+                under_furn[comp] = 255
+
+        filled_floor = np.maximum(filled_floor, under_furn)
+        filled_floor = cv2.morphologyEx(filled_floor, cv2.MORPH_CLOSE, close_kernel)
+
+    # 3. Snap floor edges to real room baseboard/wall edges via Guided Filter
+    guide_gray = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    soft_floor = _guided_filter_gray(
+        guide_gray,
+        filled_floor.astype(np.float32) / 255.0,
+        radius=10,
+        eps=2e-4,
+    )
+    soft_floor = np.clip((soft_floor - 0.2) / 0.6, 0.0, 1.0)
+    return np.ascontiguousarray(np.round(soft_floor * 255.0).astype(np.uint8))
 
 
 def filter_floor_overlapping_furniture(
@@ -200,7 +285,7 @@ def filter_floor_overlapping_furniture(
         return np.zeros_like(candidate_furniture_mask, dtype=np.uint8)
 
     h, w = floor_mask.shape[:2]
-    dilate_px = max(21, (min(h, w) // 25) | 1)
+    dilate_px = max(25, (min(h, w) // 22) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
     floor_zone = cv2.dilate((floor_mask > 0).astype(np.uint8), kernel)
 
@@ -209,7 +294,7 @@ def filter_floor_overlapping_furniture(
     )
 
     kept = np.zeros((h, w), dtype=np.uint8)
-    min_area = max(36, int(h * w * 0.0002))
+    min_area = max(30, int(h * w * 0.00015))
     for comp_id in range(1, num_labels):
         if stats[comp_id, cv2.CC_STAT_AREA] < min_area:
             continue
@@ -261,154 +346,57 @@ def _fit_ransac_plane(
     return float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
 
 
-def _fit_robust_edge_line(
-    ys: np.ndarray,
-    xs: np.ndarray,
-    is_left: bool,
-) -> tuple[float, float]:
-    """Fit x = slope * y + intercept along the outer envelope of floor scanlines."""
-    if len(ys) < 4:
-        x_const = float(np.median(xs))
-        return 0.0, x_const
-
-    # Bias slightly toward the outer envelope so occluded indentations don't pull walls inward
-    residual_scale = max(float(np.std(xs)), 8.0)
-    pts = np.column_stack((ys, xs)).astype(np.float32)
-    vx, vy, y0, x0 = cv2.fitLine(pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
-    if abs(float(vx)) < 1e-5:
-        slope = 0.0
-    else:
-        slope = float(vy / vx)
-    intercept = float(x0) - slope * float(y0)
-
-    # Re-fit on outer-envelope points (points not pulled inward by furniture)
-    predicted = slope * ys + intercept
-    diff = xs - predicted
-    if is_left:
-        outer_mask = diff <= residual_scale * 0.6
-    else:
-        outer_mask = diff >= -residual_scale * 0.6
-
-    if int(np.sum(outer_mask)) >= 4:
-        outer_pts = np.column_stack((ys[outer_mask], xs[outer_mask])).astype(np.float32)
-        vx2, vy2, y02, x02 = cv2.fitLine(outer_pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
-        if abs(float(vx2)) >= 1e-5:
-            slope = float(vy2 / vx2)
-            intercept = float(x02) - slope * float(y02)
-
-    return slope, intercept
-
-
 def estimate_perspective_corners(
     floor_mask: np.ndarray,
     furniture_mask: np.ndarray,
     depth_map: np.ndarray | None = None,
 ) -> list[list[float]]:
-    """Estimate wall-to-wall 4-point floor corners [TL, TR, BR, BL] using
-    floor contour geometry + depth-plane RANSAC vanishing/tilt estimation.
+    """Estimate a wide 3D-foreshortened perspective quad [TL, TR, BR, BL]
+    that covers the entire room floor without clipping L-shaped corners.
     """
     h, w = floor_mask.shape[:2]
-    floor_bin = (floor_mask > 0).astype(np.uint8)
+    floor_bin = (floor_mask > 25).astype(np.uint8)
 
     if int(np.sum(floor_bin)) < 100:
-        # Safe trapezoidal fallback if no floor was detected
         return [
-            [round(w * 0.18, 1), round(h * 0.55, 1)],
-            [round(w * 0.82, 1), round(h * 0.55, 1)],
-            [round(w * 0.96, 1), round(h * 0.96, 1)],
-            [round(w * 0.04, 1), round(h * 0.96, 1)],
+            [round(w * 0.15, 1), round(h * 0.40, 1)],
+            [round(w * 0.85, 1), round(h * 0.40, 1)],
+            [round(w * 1.45, 1), round(float(h - 1), 1)],
+            [round(-w * 0.45, 1), round(float(h - 1), 1)],
         ]
 
-    # Combine visible floor with lower furniture bases to recover occluded side footprints
     ys_vis, xs_vis = np.where(floor_bin > 0)
-    y_top = float(np.percentile(ys_vis, 1.5))
-    y_bottom_vis = float(np.percentile(ys_vis, 99.0))
-    y_bottom = float(h - 1) if y_bottom_vis >= h * 0.92 else y_bottom_vis
+    y_top = max(0.0, float(np.percentile(ys_vis, 0.5)) - h * 0.03)
+    y_bottom_vis = float(np.percentile(ys_vis, 99.5))
+    y_bottom = float(h - 1) if y_bottom_vis >= h * 0.85 else min(float(h - 1), y_bottom_vis + h * 0.03)
 
-    # Ensure sensible vertical floor span
-    if y_bottom - y_top < max(30.0, h * 0.08):
-        y_top = max(0.0, y_bottom - max(40.0, h * 0.25))
+    if y_bottom - y_top < max(40.0, h * 0.15):
+        y_top = max(0.0, y_bottom - max(60.0, h * 0.38))
 
-    # Build combined floor footprint restricted strictly below y_top for side wall envelope
-    combined = floor_bin.copy()
-    if np.any(furniture_mask > 0):
-        furn_bin = (furniture_mask > 0).astype(np.uint8)
-        furn_bin[: max(0, int(round(y_top))), :] = 0
-        combined = np.maximum(combined, furn_bin)
-
-    # Fit depth plane via RANSAC on visible floor pixels to capture horizon tilt
+    center_x = float(np.median(xs_vis))
     roll_slope = 0.0
     if depth_map is not None and depth_map.shape[:2] == (h, w):
         step = max(1, len(xs_vis) // 3000)
-        xs_sub = xs_vis[::step].astype(np.float64)
-        ys_sub = ys_vis[::step].astype(np.float64)
-        d_sub = depth_map[ys_vis[::step], xs_vis[::step]].astype(np.float64)
-        plane = _fit_ransac_plane(xs_sub, ys_sub, d_sub)
-        if plane is not None:
-            a_coef, b_coef, _ = plane
-            if abs(b_coef) > 1e-5:
-                # Slope dy/dx along constant depth iso-line (horizon tilt)
-                raw_roll = -a_coef / b_coef
-                roll_slope = float(np.clip(raw_roll, -0.12, 0.12))
-
-    # Extract outer left/right envelope per scanline inside [y_top, y_bottom]
-    scan_ys: list[float] = []
-    scan_lefts: list[float] = []
-    scan_rights: list[float] = []
-
-    y_start = max(0, int(round(y_top + (y_bottom - y_top) * 0.05)))
-    y_end = min(h - 1, int(round(y_bottom - (y_bottom - y_top) * 0.03)))
-    stride = max(1, (y_end - y_start) // 120)
-
-    for y in range(y_start, max(y_start + 1, y_end + 1), stride):
-        row_xs = np.where(combined[y] > 0)[0]
-        if len(row_xs) >= max(20, int(w * 0.08)):
-            scan_ys.append(float(y))
-            scan_lefts.append(float(row_xs[0]))
-            scan_rights.append(float(row_xs[-1]))
-
-    if len(scan_ys) >= 4:
-        ys_arr = np.asarray(scan_ys, dtype=np.float64)
-        left_slope, left_intercept = _fit_robust_edge_line(
-            ys_arr, np.asarray(scan_lefts, dtype=np.float64), is_left=True
+        plane = _fit_ransac_plane(
+            xs_vis[::step].astype(np.float64),
+            ys_vis[::step].astype(np.float64),
+            depth_map[ys_vis[::step], xs_vis[::step]].astype(np.float64),
         )
-        right_slope, right_intercept = _fit_robust_edge_line(
-            ys_arr, np.asarray(scan_rights, dtype=np.float64), is_left=False
-        )
-        tl_x = left_slope * y_top + left_intercept
-        bl_x = left_slope * y_bottom + left_intercept
-        tr_x = right_slope * y_top + right_intercept
-        br_x = right_slope * y_bottom + right_intercept
-    else:
-        tl_x = float(np.percentile(xs_vis, 2))
-        tr_x = float(np.percentile(xs_vis, 98))
-        bl_x = tl_x
-        br_x = tr_x
+        if plane is not None and abs(plane[1]) > 1e-5:
+            roll_slope = float(np.clip(-plane[0] / plane[1], -0.08, 0.08))
 
-    # If the visible floor touches the left/right edges in foreground, clamp cleanly
-    pad_margin_x = w * 0.12
-    tl_x = float(np.clip(tl_x, -pad_margin_x, w + pad_margin_x))
-    tr_x = float(np.clip(tr_x, -pad_margin_x, w + pad_margin_x))
-    bl_x = float(np.clip(bl_x, -pad_margin_x, w + pad_margin_x))
-    br_x = float(np.clip(br_x, -pad_margin_x, w + pad_margin_x))
+    # Wide perspective trapezoid (top_w ~ 0.65*w, bot_w ~ 1.85*w) guarantees full floor coverage
+    # while creating strong 3D depth compression toward the back wall
+    top_w = w * 0.68
+    bot_w = w * 1.88
 
-    # Enforce proper left < right ordering
-    min_top_w = max(40.0, w * 0.12)
-    if tr_x - tl_x < min_top_w:
-        mid_top = (tl_x + tr_x) * 0.5
-        tl_x = mid_top - min_top_w * 0.5
-        tr_x = mid_top + min_top_w * 0.5
+    tl_x = center_x - top_w * 0.5
+    tr_x = center_x + top_w * 0.5
+    bl_x = (w * 0.5) - bot_w * 0.5
+    br_x = (w * 0.5) + bot_w * 0.5
 
-    min_bot_w = max(60.0, w * 0.2)
-    if br_x - bl_x < min_bot_w:
-        mid_bot = (bl_x + br_x) * 0.5
-        bl_x = mid_bot - min_bot_w * 0.5
-        br_x = mid_bot + min_bot_w * 0.5
-
-    # Apply subtle horizon tilt from RANSAC depth plane to top wall edge
-    mid_top_x = (tl_x + tr_x) * 0.5
-    tl_y = float(np.clip(y_top + roll_slope * (tl_x - mid_top_x), 0.0, y_bottom - 30.0))
-    tr_y = float(np.clip(y_top + roll_slope * (tr_x - mid_top_x), 0.0, y_bottom - 30.0))
+    tl_y = float(np.clip(y_top + roll_slope * (tl_x - center_x), 0.0, y_bottom - 40.0))
+    tr_y = float(np.clip(y_top + roll_slope * (tr_x - center_x), 0.0, y_bottom - 40.0))
 
     return [
         [round(tl_x, 1), round(tl_y, 1)],
@@ -432,25 +420,25 @@ def analyze_room_masks_and_corners(
     raw_furniture_mask: np.ndarray,
     depth_map: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Run boundary refinement, floor-overlap filtering, and perspective corner estimation."""
-    refined_floor = refine_mask_boundaries(raw_floor_mask, room_bgr)
+    """Run Trimap alpha matting, wall-snapped floor mask, and perspective estimation."""
     overlapping_furniture = filter_floor_overlapping_furniture(
-        refined_floor, raw_furniture_mask
+        raw_floor_mask, raw_furniture_mask
     )
-    refined_furniture = refine_mask_boundaries(overlapping_furniture, room_bgr)
+    furniture_alpha = refine_furniture_alpha_matte(overlapping_furniture, room_bgr)
+    floor_alpha = refine_floor_alpha_matte(raw_floor_mask, furniture_alpha, room_bgr)
 
     auto_corners = estimate_perspective_corners(
-        floor_mask=refined_floor,
-        furniture_mask=refined_furniture,
+        floor_mask=floor_alpha,
+        furniture_mask=furniture_alpha,
         depth_map=depth_map,
     )
 
     return {
         "auto_corners": auto_corners,
-        "floor_mask": refined_floor,
-        "furniture_mask": refined_furniture,
-        "floor_mask_b64": encode_mask_png_b64(refined_floor),
-        "furniture_mask_b64": encode_mask_png_b64(refined_furniture),
+        "floor_mask": floor_alpha,
+        "furniture_mask": furniture_alpha,
+        "floor_mask_b64": encode_mask_png_b64(floor_alpha),
+        "furniture_mask_b64": encode_mask_png_b64(furniture_alpha),
     }
 
 
@@ -468,7 +456,7 @@ def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
     seg_inputs = {k: v.to(bundle.device) for k, v in seg_inputs.items()}
     with torch.no_grad():
         seg_outputs = bundle.seg_model(**seg_inputs)
-        logits = seg_outputs.logits  # (1, num_classes, h_out, w_out)
+        logits = seg_outputs.logits
         upsampled = F.interpolate(
             logits,
             size=(room_h, room_w),
@@ -482,7 +470,7 @@ def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
         np.isin(pred_classes, bundle.furniture_class_ids).astype(np.uint8) * 255
     )
 
-    # 2. Depth Anything V2 monocular depth estimation (optional if available)
+    # 2. Depth Anything V2 monocular depth estimation
     depth_map: np.ndarray | None = None
     if bundle.depth_processor is not None and bundle.depth_model is not None:
         depth_inputs = bundle.depth_processor(images=rgb_pil, return_tensors="pt")
