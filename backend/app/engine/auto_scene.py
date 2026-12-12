@@ -1,33 +1,31 @@
-"""Automatic room scene analysis: SegFormer ADE20K floor/furniture segmentation
-and Depth Anything V2 + RANSAC perspective floor corner estimation.
+"""Automatic room scene analysis: ONNX SegFormer ADE20K floor/furniture segmentation
+and ONNX Depth Anything V2 + RANSAC perspective floor corner estimation.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
-import torch
-import torch.nn.functional as F
-from PIL import Image
-from transformers import (
-    AutoImageProcessor,
-    AutoModelForDepthEstimation,
-    SegformerForSemanticSegmentation,
-    SegformerImageProcessor,
-)
+import onnxruntime as ort
 
 logger = logging.getLogger(__name__)
 
-SEGFORMER_MODEL_ID = "nvidia/segformer-b2-finetuned-ade-512-512"
-DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
+MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
+SEGFORMER_ONNX_PATH = MODELS_DIR / "segformer_b2_fp16.onnx"
+DEPTH_ONNX_PATH = MODELS_DIR / "depth_anything_v2_fp16.onnx"
+LABELS_JSON_PATH = MODELS_DIR / "ade20k_labels.json"
 
-# ADE20K semantic label matching keywords
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
 _FLOOR_KEYWORDS = ("floor", "rug", "carpet")
 _FURNITURE_KEYWORDS = (
     "sofa",
@@ -53,11 +51,8 @@ _FURNITURE_KEYWORDS = (
 
 @dataclass
 class _SceneModelBundle:
-    device: torch.device
-    seg_processor: SegformerImageProcessor
-    seg_model: SegformerForSemanticSegmentation
-    depth_processor: Any | None = None
-    depth_model: Any | None = None
+    seg_session: ort.InferenceSession
+    depth_session: ort.InferenceSession | None = None
     floor_class_ids: tuple[int, ...] = ()
     furniture_class_ids: tuple[int, ...] = ()
 
@@ -69,7 +64,6 @@ _CACHED_MODELS: _SceneModelBundle | None = None
 def _resolve_ade20k_class_ids(
     id2label: dict[int | str, str],
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Map ADE20K config id2label names to floor and foreground furniture class IDs."""
     floor_ids: list[int] = []
     furniture_ids: list[int] = []
 
@@ -84,8 +78,21 @@ def _resolve_ade20k_class_ids(
     return tuple(sorted(floor_ids)), tuple(sorted(furniture_ids))
 
 
+def _create_ort_session(model_path: Path) -> ort.InferenceSession:
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
+    opts.enable_cpu_mem_arena = False
+    opts.enable_mem_pattern = False
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return ort.InferenceSession(
+        str(model_path),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+
 def load_scene_models(force_reload: bool = False) -> _SceneModelBundle:
-    """Load and globally cache SegFormer ADE20K and Depth Anything V2 models."""
+    """Load and globally cache ONNX SegFormer ADE20K and Depth Anything V2 sessions."""
     global _CACHED_MODELS
     if _CACHED_MODELS is not None and not force_reload:
         return _CACHED_MODELS
@@ -94,40 +101,44 @@ def load_scene_models(force_reload: bool = False) -> _SceneModelBundle:
         if _CACHED_MODELS is not None and not force_reload:
             return _CACHED_MODELS
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        logger.info("Loading SegFormer (%s) on %s...", SEGFORMER_MODEL_ID, device)
-
-        seg_processor = SegformerImageProcessor.from_pretrained(SEGFORMER_MODEL_ID)
-        seg_model = SegformerForSemanticSegmentation.from_pretrained(SEGFORMER_MODEL_ID)
-        seg_model.to(device)
-        seg_model.eval()
-
-        floor_ids, furniture_ids = _resolve_ade20k_class_ids(seg_model.config.id2label)
-
-        depth_processor = None
-        depth_model = None
-        try:
-            logger.info("Loading Depth Anything V2 (%s) on %s...", DEPTH_MODEL_ID, device)
-            depth_processor = AutoImageProcessor.from_pretrained(DEPTH_MODEL_ID)
-            depth_model = AutoModelForDepthEstimation.from_pretrained(DEPTH_MODEL_ID)
-            depth_model.to(device)
-            depth_model.eval()
-        except Exception as exc:  # pragma: no cover - optional fallback path
-            logger.warning(
-                "Depth Anything V2 unavailable (%s); using floor contour + gradient RANSAC fallback.",
-                exc,
+        if not SEGFORMER_ONNX_PATH.exists() or not LABELS_JSON_PATH.exists():
+            raise FileNotFoundError(
+                f"Missing ONNX model files in {MODELS_DIR}. Run export_onnx.py first."
             )
 
+        logger.info("Loading ONNX SegFormer (%s)...", SEGFORMER_ONNX_PATH.name)
+        seg_session = _create_ort_session(SEGFORMER_ONNX_PATH)
+        id2label = json.loads(LABELS_JSON_PATH.read_text(encoding="utf-8"))
+        floor_ids, furniture_ids = _resolve_ade20k_class_ids(id2label)
+
+        depth_session = None
+        if DEPTH_ONNX_PATH.exists():
+            try:
+                logger.info("Loading ONNX Depth Anything V2 (%s)...", DEPTH_ONNX_PATH.name)
+                depth_session = _create_ort_session(DEPTH_ONNX_PATH)
+            except Exception as exc:
+                logger.warning(
+                    "Depth Anything V2 ONNX unavailable (%s); using RANSAC fallback.",
+                    exc,
+                )
+
         _CACHED_MODELS = _SceneModelBundle(
-            device=device,
-            seg_processor=seg_processor,
-            seg_model=seg_model,
-            depth_processor=depth_processor,
-            depth_model=depth_model,
+            seg_session=seg_session,
+            depth_session=depth_session,
             floor_class_ids=floor_ids,
             furniture_class_ids=furniture_ids,
         )
         return _CACHED_MODELS
+
+
+def _preprocess_bgr(room_bgr: np.ndarray, size_hw: tuple[int, int]) -> np.ndarray:
+    """Resize BGR image to (H, W) and normalize with ImageNet mean/std to NCHW float32."""
+    target_h, target_w = size_hw
+    rgb = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2RGB)
+    resized = cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+    tensor = resized.astype(np.float32) / 255.0
+    tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
+    return np.ascontiguousarray((tensor - _IMAGENET_MEAN) / _IMAGENET_STD, dtype=np.float32)
 
 
 def _guided_filter_gray(
@@ -171,15 +182,12 @@ def refine_furniture_alpha_matte(
     raw_mask: np.ndarray,
     room_bgr: np.ndarray,
 ) -> np.ndarray:
-    """Background-remover style Trimap + GrabCut + Guided Alpha Matting (0..255 soft alpha)
-    so thin sofa/table legs and curtain edges cut out cleanly without jagged pixels.
-    """
+    """Background-remover style Trimap + GrabCut + Guided Alpha Matting (0..255 soft alpha)."""
     h, w = room_bgr.shape[:2]
     binary = (raw_mask > 0).astype(np.uint8) * 255
     if not np.any(binary):
         return np.zeros((h, w), dtype=np.uint8)
 
-    # Build trimap: definite foreground (eroded), unknown boundary band (dilated - eroded)
     erode_k = max(5, (min(h, w) // 130) | 1)
     dilate_k = max(13, (min(h, w) // 55) | 1)
     erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_k, erode_k))
@@ -188,7 +196,6 @@ def refine_furniture_alpha_matte(
     sure_fg = cv2.erode(binary, erode_kernel)
     probable_fg = cv2.dilate(binary, dilate_kernel)
 
-    # Run Trimap-initialized GrabCut to snap boundaries onto real object edges (legs, bases)
     if np.any(sure_fg > 0) and np.any(probable_fg == 0):
         gc_mask = np.full((h, w), cv2.GC_BGD, dtype=np.uint8)
         gc_mask[probable_fg > 0] = cv2.GC_PR_FGD
@@ -216,15 +223,12 @@ def refine_furniture_alpha_matte(
     else:
         snapped = binary.astype(np.float32) / 255.0
 
-    # Preserve thin legs from raw mask that erosion might have thinned out
     raw_soft = binary.astype(np.float32) / 255.0
     combined_soft = np.maximum(snapped, raw_soft * 0.85)
 
-    # Sub-pixel edge-aware alpha matting using room luminance as high-res guide
     guide_gray = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     alpha_matte = _guided_filter_gray(guide_gray, combined_soft, radius=9, eps=1.5e-4)
 
-    # Contrast-stretch the alpha transition band for crisp, anti-aliased cutout edges
     alpha_matte = np.clip((alpha_matte - 0.18) / (0.82 - 0.18), 0.0, 1.0)
     return np.ascontiguousarray(np.round(alpha_matte * 255.0).astype(np.uint8))
 
@@ -240,12 +244,10 @@ def refine_floor_alpha_matte(
     if not np.any(floor_bin):
         return np.zeros((h, w), dtype=np.uint8)
 
-    # 1. Close internal gaps & extend slightly into wall baseboards
     k_close = max(19, (min(h, w) // 25) | 1)
     close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
     filled_floor = cv2.morphologyEx(floor_bin, cv2.MORPH_CLOSE, close_kernel)
 
-    # 2. Extend floor footprint underneath floor-touching furniture (sofas, tables, beds)
     if np.any(furniture_alpha > 40):
         furn_bin = (furniture_alpha > 40).astype(np.uint8)
         dil_k = max(15, (min(h, w) // 35) | 1)
@@ -264,7 +266,6 @@ def refine_floor_alpha_matte(
         filled_floor = np.maximum(filled_floor, under_furn)
         filled_floor = cv2.morphologyEx(filled_floor, cv2.MORPH_CLOSE, close_kernel)
 
-    # 3. Snap floor edges to real room baseboard/wall edges via Guided Filter
     guide_gray = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     soft_floor = _guided_filter_gray(
         guide_gray,
@@ -351,9 +352,7 @@ def estimate_perspective_corners(
     furniture_mask: np.ndarray,
     depth_map: np.ndarray | None = None,
 ) -> list[list[float]]:
-    """Estimate a wide 3D-foreshortened perspective quad [TL, TR, BR, BL]
-    that covers the entire room floor without clipping L-shaped corners.
-    """
+    """Estimate a wide 3D-foreshortened perspective quad [TL, TR, BR, BL]."""
     h, w = floor_mask.shape[:2]
     floor_bin = (floor_mask > 25).astype(np.uint8)
 
@@ -385,8 +384,6 @@ def estimate_perspective_corners(
         if plane is not None and abs(plane[1]) > 1e-5:
             roll_slope = float(np.clip(-plane[0] / plane[1], -0.08, 0.08))
 
-    # Wide perspective trapezoid (top_w ~ 0.65*w, bot_w ~ 1.85*w) guarantees full floor coverage
-    # while creating strong 3D depth compression toward the back wall
     top_w = w * 0.68
     bot_w = w * 1.88
 
@@ -443,59 +440,73 @@ def analyze_room_masks_and_corners(
 
 
 def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
-    """Run SegFormer semantic segmentation and Depth Anything V2 auto-perspective on room_bgr."""
+    """Run ONNX SegFormer semantic segmentation and Depth Anything V2 auto-perspective."""
     if not isinstance(room_bgr, np.ndarray) or room_bgr.size == 0:
         raise ValueError("room_bgr must be a non-empty numpy array.")
 
     bundle = load_scene_models()
-    room_h, room_w = room_bgr.shape[:2]
-    rgb_pil = Image.fromarray(cv2.cvtColor(room_bgr, cv2.COLOR_BGR2RGB))
+    orig_h, orig_w = room_bgr.shape[:2]
 
-    # 1. SegFormer ADE20K semantic segmentation
-    seg_inputs = bundle.seg_processor(images=rgb_pil, return_tensors="pt")
-    seg_inputs = {k: v.to(bundle.device) for k, v in seg_inputs.items()}
-    with torch.no_grad():
-        seg_outputs = bundle.seg_model(**seg_inputs)
-        logits = seg_outputs.logits
-        upsampled = F.interpolate(
-            logits,
-            size=(room_h, room_w),
-            mode="bilinear",
-            align_corners=False,
-        )
-        pred_classes = upsampled.argmax(dim=1).squeeze(0).cpu().numpy()
+    # Cap internal working resolution at 1024px to stay safely under 512MB RAM on Render
+    max_dim = max(orig_h, orig_w)
+    if max_dim > 1024:
+        scale = 1024.0 / max_dim
+        work_w = max(64, int(round(orig_w * scale)))
+        work_h = max(64, int(round(orig_h * scale)))
+        work_bgr = cv2.resize(room_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    else:
+        scale = 1.0
+        work_w, work_h = orig_w, orig_h
+        work_bgr = room_bgr
+
+    # 1. SegFormer ADE20K semantic segmentation (ONNX)
+    seg_input = _preprocess_bgr(work_bgr, (512, 512))
+    logits = bundle.seg_session.run(["logits"], {"pixel_values": seg_input})[0][0]  # (C, 128, 128)
+    pred_small = np.argmax(logits, axis=0).astype(np.uint8)
+    pred_classes = cv2.resize(pred_small, (work_w, work_h), interpolation=cv2.INTER_NEAREST)
 
     raw_floor = np.isin(pred_classes, bundle.floor_class_ids).astype(np.uint8) * 255
-    raw_furniture = (
-        np.isin(pred_classes, bundle.furniture_class_ids).astype(np.uint8) * 255
-    )
+    raw_furniture = np.isin(pred_classes, bundle.furniture_class_ids).astype(np.uint8) * 255
 
-    # 2. Depth Anything V2 monocular depth estimation
+    # 2. Depth Anything V2 monocular depth estimation (ONNX)
     depth_map: np.ndarray | None = None
-    if bundle.depth_processor is not None and bundle.depth_model is not None:
-        depth_inputs = bundle.depth_processor(images=rgb_pil, return_tensors="pt")
-        depth_inputs = {k: v.to(bundle.device) for k, v in depth_inputs.items()}
-        with torch.no_grad():
-            depth_outputs = bundle.depth_model(**depth_inputs)
-            predicted_depth = depth_outputs.predicted_depth
-            depth_resized = F.interpolate(
-                predicted_depth.unsqueeze(1),
-                size=(room_h, room_w),
-                mode="bicubic",
-                align_corners=False,
-            )
-            depth_map = depth_resized.squeeze().cpu().numpy().astype(np.float32)
+    if bundle.depth_session is not None:
+        depth_input = _preprocess_bgr(work_bgr, (518, 518))
+        pred_depth = bundle.depth_session.run(
+            ["predicted_depth"], {"pixel_values": depth_input}
+        )[0][0]
+        depth_map = cv2.resize(
+            pred_depth.astype(np.float32),
+            (work_w, work_h),
+            interpolation=cv2.INTER_CUBIC,
+        )
 
     result = analyze_room_masks_and_corners(
-        room_bgr=room_bgr,
+        room_bgr=work_bgr,
         raw_floor_mask=raw_floor,
         raw_furniture_mask=raw_furniture,
         depth_map=depth_map,
     )
+
+    floor_alpha = result["floor_mask"]
+    furniture_alpha = result["furniture_mask"]
+    auto_corners = result["auto_corners"]
+
+    if scale != 1.0:
+        inv_scale = 1.0 / scale
+        floor_alpha = cv2.resize(floor_alpha, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+        furniture_alpha = cv2.resize(
+            furniture_alpha, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
+        )
+        auto_corners = [
+            [round(pt[0] * inv_scale, 1), round(pt[1] * inv_scale, 1)]
+            for pt in auto_corners
+        ]
+
     return {
-        "auto_corners": result["auto_corners"],
-        "floor_mask_b64": result["floor_mask_b64"],
-        "furniture_mask_b64": result["furniture_mask_b64"],
-        "width": room_w,
-        "height": room_h,
+        "auto_corners": auto_corners,
+        "floor_mask_b64": encode_mask_png_b64(floor_alpha),
+        "furniture_mask_b64": encode_mask_png_b64(furniture_alpha),
+        "width": orig_w,
+        "height": orig_h,
     }
