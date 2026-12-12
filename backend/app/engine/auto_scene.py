@@ -112,16 +112,7 @@ def load_scene_models(force_reload: bool = False) -> _SceneModelBundle:
         floor_ids, furniture_ids = _resolve_ade20k_class_ids(id2label)
 
         depth_session = None
-        if DEPTH_ONNX_PATH.exists():
-            try:
-                logger.info("Loading ONNX Depth Anything V2 (%s)...", DEPTH_ONNX_PATH.name)
-                depth_session = _create_ort_session(DEPTH_ONNX_PATH)
-            except Exception as exc:
-                logger.warning(
-                    "Depth Anything V2 ONNX unavailable (%s); using RANSAC fallback.",
-                    exc,
-                )
-
+       
         _CACHED_MODELS = _SceneModelBundle(
             seg_session=seg_session,
             depth_session=depth_session,
@@ -182,56 +173,16 @@ def refine_furniture_alpha_matte(
     raw_mask: np.ndarray,
     room_bgr: np.ndarray,
 ) -> np.ndarray:
-    """Background-remover style Trimap + GrabCut + Guided Alpha Matting (0..255 soft alpha)."""
+    """Fast edge-aware Guided Alpha Matting (0..255 soft alpha)."""
     h, w = room_bgr.shape[:2]
-    binary = (raw_mask > 0).astype(np.uint8) * 255
-    if not np.any(binary):
+    binary = (raw_mask > 0).astype(np.float32)
+    if not np.any(binary > 0):
         return np.zeros((h, w), dtype=np.uint8)
 
-    erode_k = max(5, (min(h, w) // 130) | 1)
-    dilate_k = max(13, (min(h, w) // 55) | 1)
-    erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_k, erode_k))
-    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
-
-    sure_fg = cv2.erode(binary, erode_kernel)
-    probable_fg = cv2.dilate(binary, dilate_kernel)
-
-    if np.any(sure_fg > 0) and np.any(probable_fg == 0):
-        gc_mask = np.full((h, w), cv2.GC_BGD, dtype=np.uint8)
-        gc_mask[probable_fg > 0] = cv2.GC_PR_FGD
-        gc_mask[sure_fg > 0] = cv2.GC_FGD
-
-        bgd_model = np.zeros((1, 65), dtype=np.float64)
-        fgd_model = np.zeros((1, 65), dtype=np.float64)
-        try:
-            cv2.grabCut(
-                room_bgr,
-                gc_mask,
-                None,
-                bgd_model,
-                fgd_model,
-                3,
-                cv2.GC_INIT_WITH_MASK,
-            )
-            snapped = np.where(
-                (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
-                1.0,
-                0.0,
-            ).astype(np.float32)
-        except cv2.error:
-            snapped = binary.astype(np.float32) / 255.0
-    else:
-        snapped = binary.astype(np.float32) / 255.0
-
-    raw_soft = binary.astype(np.float32) / 255.0
-    combined_soft = np.maximum(snapped, raw_soft * 0.85)
-
     guide_gray = cv2.cvtColor(room_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    alpha_matte = _guided_filter_gray(guide_gray, combined_soft, radius=9, eps=1.5e-4)
-
+    alpha_matte = _guided_filter_gray(guide_gray, binary, radius=8, eps=1.5e-4)
     alpha_matte = np.clip((alpha_matte - 0.18) / (0.82 - 0.18), 0.0, 1.0)
     return np.ascontiguousarray(np.round(alpha_matte * 255.0).astype(np.uint8))
-
 
 def refine_floor_alpha_matte(
     raw_floor_mask: np.ndarray,
@@ -449,8 +400,8 @@ def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
 
     # Cap internal working resolution at 1024px to stay safely under 512MB RAM on Render
     max_dim = max(orig_h, orig_w)
-    if max_dim > 1024:
-        scale = 1024.0 / max_dim
+    if max_dim > 512:
+        scale = 512.0 / max_dim
         work_w = max(64, int(round(orig_w * scale)))
         work_h = max(64, int(round(orig_h * scale)))
         work_bgr = cv2.resize(room_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
