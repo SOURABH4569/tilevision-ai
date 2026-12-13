@@ -1,10 +1,11 @@
 """Automatic room scene analysis: ONNX SegFormer ADE20K floor/furniture segmentation
-and ONNX Depth Anything V2 + RANSAC perspective floor corner estimation.
+and RANSAC perspective floor corner estimation (optimized for 512MB RAM).
 """
 
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import logging
 import threading
@@ -80,19 +81,22 @@ def _resolve_ade20k_class_ids(
 
 def _create_ort_session(model_path: Path) -> ort.InferenceSession:
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2
+    opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     opts.enable_cpu_mem_arena = False
     opts.enable_mem_pattern = False
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    # ORT_ENABLE_BASIC avoids duplicating FP16/FP32 weight tensors in RAM during graph fusion
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
     return ort.InferenceSession(
         str(model_path),
         sess_options=opts,
         providers=["CPUExecutionProvider"],
     )
 
+
 def load_scene_models(force_reload: bool = False) -> _SceneModelBundle:
-    """Load and globally cache ONNX SegFormer ADE20K and Depth Anything V2 sessions."""
+    """Load and globally cache ONNX SegFormer ADE20K session."""
     global _CACHED_MODELS
     if _CACHED_MODELS is not None and not force_reload:
         return _CACHED_MODELS
@@ -106,19 +110,18 @@ def load_scene_models(force_reload: bool = False) -> _SceneModelBundle:
                 f"Missing ONNX model files in {MODELS_DIR}. Run export_onnx.py first."
             )
 
-        logger.info("Loading ONNX SegFormer (%s)...", SEGFORMER_ONNX_PATH.name)
+        logger.info("Loading ONNX SegFormer (%s) in low-RAM mode...", SEGFORMER_ONNX_PATH.name)
         seg_session = _create_ort_session(SEGFORMER_ONNX_PATH)
         id2label = json.loads(LABELS_JSON_PATH.read_text(encoding="utf-8"))
         floor_ids, furniture_ids = _resolve_ade20k_class_ids(id2label)
 
-        depth_session = None
-       
         _CACHED_MODELS = _SceneModelBundle(
             seg_session=seg_session,
-            depth_session=depth_session,
+            depth_session=None,
             floor_class_ids=floor_ids,
             furniture_class_ids=furniture_ids,
         )
+        gc.collect()
         return _CACHED_MODELS
 
 
@@ -183,6 +186,7 @@ def refine_furniture_alpha_matte(
     alpha_matte = _guided_filter_gray(guide_gray, binary, radius=8, eps=1.5e-4)
     alpha_matte = np.clip((alpha_matte - 0.18) / (0.82 - 0.18), 0.0, 1.0)
     return np.ascontiguousarray(np.round(alpha_matte * 255.0).astype(np.uint8))
+
 
 def refine_floor_alpha_matte(
     raw_floor_mask: np.ndarray,
@@ -367,8 +371,9 @@ def analyze_room_masks_and_corners(
     raw_floor_mask: np.ndarray,
     raw_furniture_mask: np.ndarray,
     depth_map: np.ndarray | None = None,
+    encode_b64: bool = True,
 ) -> dict[str, Any]:
-    """Run Trimap alpha matting, wall-snapped floor mask, and perspective estimation."""
+    """Run Guided alpha matting, wall-snapped floor mask, and perspective estimation."""
     overlapping_furniture = filter_floor_overlapping_furniture(
         raw_floor_mask, raw_furniture_mask
     )
@@ -381,24 +386,25 @@ def analyze_room_masks_and_corners(
         depth_map=depth_map,
     )
 
-    return {
+    out: dict[str, Any] = {
         "auto_corners": auto_corners,
         "floor_mask": floor_alpha,
         "furniture_mask": furniture_alpha,
-        "floor_mask_b64": encode_mask_png_b64(floor_alpha),
-        "furniture_mask_b64": encode_mask_png_b64(furniture_alpha),
     }
+    if encode_b64:
+        out["floor_mask_b64"] = encode_mask_png_b64(floor_alpha)
+        out["furniture_mask_b64"] = encode_mask_png_b64(furniture_alpha)
+    return out
 
 
 def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
-    """Run ONNX SegFormer semantic segmentation and Depth Anything V2 auto-perspective."""
+    """Run ONNX SegFormer semantic segmentation and auto-perspective in low-RAM mode."""
     if not isinstance(room_bgr, np.ndarray) or room_bgr.size == 0:
         raise ValueError("room_bgr must be a non-empty numpy array.")
 
     bundle = load_scene_models()
     orig_h, orig_w = room_bgr.shape[:2]
 
-    # Cap internal working resolution at 1024px to stay safely under 512MB RAM on Render
     max_dim = max(orig_h, orig_w)
     if max_dim > 512:
         scale = 512.0 / max_dim
@@ -412,32 +418,24 @@ def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
 
     # 1. SegFormer ADE20K semantic segmentation (ONNX)
     seg_input = _preprocess_bgr(work_bgr, (512, 512))
-    logits = bundle.seg_session.run(["logits"], {"pixel_values": seg_input})[0][0]  # (C, 128, 128)
+    logits = bundle.seg_session.run(["logits"], {"pixel_values": seg_input})[0][0]
     pred_small = np.argmax(logits, axis=0).astype(np.uint8)
-    pred_classes = cv2.resize(pred_small, (work_w, work_h), interpolation=cv2.INTER_NEAREST)
+    del logits, seg_input
+    gc.collect()
 
+    pred_classes = cv2.resize(pred_small, (work_w, work_h), interpolation=cv2.INTER_NEAREST)
     raw_floor = np.isin(pred_classes, bundle.floor_class_ids).astype(np.uint8) * 255
     raw_furniture = np.isin(pred_classes, bundle.furniture_class_ids).astype(np.uint8) * 255
-
-    # 2. Depth Anything V2 monocular depth estimation (ONNX)
-    depth_map: np.ndarray | None = None
-    if bundle.depth_session is not None:
-        depth_input = _preprocess_bgr(work_bgr, (518, 518))
-        pred_depth = bundle.depth_session.run(
-            ["predicted_depth"], {"pixel_values": depth_input}
-        )[0][0]
-        depth_map = cv2.resize(
-            pred_depth.astype(np.float32),
-            (work_w, work_h),
-            interpolation=cv2.INTER_CUBIC,
-        )
+    del pred_small, pred_classes
 
     result = analyze_room_masks_and_corners(
         room_bgr=work_bgr,
         raw_floor_mask=raw_floor,
         raw_furniture_mask=raw_furniture,
-        depth_map=depth_map,
+        depth_map=None,
+        encode_b64=False,
     )
+    del raw_floor, raw_furniture
 
     floor_alpha = result["floor_mask"]
     furniture_alpha = result["furniture_mask"]
@@ -454,10 +452,13 @@ def analyze_room_scene(room_bgr: np.ndarray) -> dict[str, Any]:
             for pt in auto_corners
         ]
 
-    return {
+    payload = {
         "auto_corners": auto_corners,
         "floor_mask_b64": encode_mask_png_b64(floor_alpha),
         "furniture_mask_b64": encode_mask_png_b64(furniture_alpha),
         "width": orig_w,
         "height": orig_h,
     }
+    del floor_alpha, furniture_alpha
+    gc.collect()
+    return payload
